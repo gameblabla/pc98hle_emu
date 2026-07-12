@@ -1,0 +1,21 @@
+CC ?= gcc
+CFLAGS ?= -std=gnu11 -O2 -Wall -Wextra -Isrc
+SDL_CONFIG := $(shell command -v sdl-config 2>/dev/null)
+ifeq ($(SDL_CONFIG),)
+CFLAGS += -DUSE_LOCAL_SDL_STUB
+SDL_STUB_SRCS = src/host/sdl_stub.c
+LIBS = -lm -ldl
+else
+CFLAGS += $(shell sdl-config --cflags)
+LIBS = $(shell sdl-config --libs) -lm -ldl
+endif
+SRCS = src/main.c src/pc98/pc98.c src/pc98/cgrom.c src/pc98/hdi.c src/pc98/zx0.c src/pc98/render.c src/pc98/input.c src/cpu/i386.c src/cpu/fpu.c $(SDL_STUB_SRCS)
+OBJS = $(SRCS:.c=.o)
+TARGET = pc98_hle
+all: $(TARGET)
+$(TARGET): $(OBJS)
+	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LIBS)
+clean:
+	rm -f $(OBJS) $(TARGET)
+run: $(TARGET)
+	./$(TARGET)

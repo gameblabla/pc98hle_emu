@@ -1,0 +1,1176 @@
+diff -ruN '--exclude=*.o' '--exclude=pc98_hle*' '--exclude=*.pre_*' /mnt/data/title_pkg_extract/pc98hle_vg2_title_chain_fixed/src/SDL/SDL.h /mnt/data/vg2_gameplay_fix/src/SDL/SDL.h
+--- /mnt/data/title_pkg_extract/pc98hle_vg2_title_chain_fixed/src/SDL/SDL.h	2026-07-12 00:25:47.000000000 +0000
++++ /mnt/data/vg2_gameplay_fix/src/SDL/SDL.h	2026-07-12 02:49:59.156494860 +0000
+@@ -226,6 +226,17 @@
+ #define SDLK_ESCAPE 27
+ #define SDLK_SPACE 32
+ #define SDLK_DELETE 127
++/* SDL 1.2 keypad key symbols. */
++#define SDLK_KP0 256
++#define SDLK_KP1 257
++#define SDLK_KP2 258
++#define SDLK_KP3 259
++#define SDLK_KP4 260
++#define SDLK_KP5 261
++#define SDLK_KP6 262
++#define SDLK_KP7 263
++#define SDLK_KP8 264
++#define SDLK_KP9 265
+ #define SDLK_UP 273
+ #define SDLK_DOWN 274
+ #define SDLK_RIGHT 275
+diff -ruN '--exclude=*.o' '--exclude=pc98_hle*' '--exclude=*.pre_*' /mnt/data/title_pkg_extract/pc98hle_vg2_title_chain_fixed/src/cpu/i386.c /mnt/data/vg2_gameplay_fix/src/cpu/i386.c
+--- /mnt/data/title_pkg_extract/pc98hle_vg2_title_chain_fixed/src/cpu/i386.c	2026-07-12 00:25:47.000000000 +0000
++++ /mnt/data/vg2_gameplay_fix/src/cpu/i386.c	2026-07-12 03:25:25.884343520 +0000
+@@ -1729,11 +1729,11 @@
+             else { u32 off=read32(cpu,cpu->regs.eip); u16 seg=read16(cpu,cpu->regs.eip+4); push32(cpu,cpu->regs.cs); push32(cpu,cpu->regs.eip+6); cpu->regs.cs=seg; cpu->regs.eip=off; }
+             break;
+         }
+-        case 0xE3: {  /* JECXZ rel8 */
++        case 0xE3: {  /* JCXZ/JECXZ rel8: address size selects CX or ECX. */
+             i8 rel = (i8)read8(cpu, cpu->regs.eip++);
+-            if (cpu->regs.ecx == 0) {
+-                cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF;
+-            }
++            u32 count = address_size_16 ? (cpu->regs.ecx & 0xffffu) : cpu->regs.ecx;
++            if (count == 0)
++                cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFFu;
+             break;
+         }
+         
+@@ -2939,28 +2939,37 @@
+         }
+ 
+         /* LOOP / LOOPcc */
+-        case 0xE0: {  /* LOOPNE/JECXZ */
++        case 0xE0: {  /* LOOPNE/LOOPNZ */
+             i8 rel = (i8)read8(cpu, cpu->regs.eip++);
+-            cpu->regs.ecx--;
+-            if (cpu->regs.ecx != 0 && !GET_ZF(cpu)) {
+-                cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF;
+-            }
++            u32 count;
++            if(address_size_16){
++                count = ((cpu->regs.ecx & 0xffffu) - 1u) & 0xffffu;
++                cpu->regs.ecx = (cpu->regs.ecx & 0xffff0000u) | count;
++            } else count = --cpu->regs.ecx;
++            if (count != 0 && !GET_ZF(cpu))
++                cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFFu;
+             break;
+         }
+-        case 0xE1: {  /* LOOPE */
++        case 0xE1: {  /* LOOPE/LOOPZ */
+             i8 rel = (i8)read8(cpu, cpu->regs.eip++);
+-            cpu->regs.ecx--;
+-            if (cpu->regs.ecx != 0 && GET_ZF(cpu)) {
+-                cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF;
+-            }
++            u32 count;
++            if(address_size_16){
++                count = ((cpu->regs.ecx & 0xffffu) - 1u) & 0xffffu;
++                cpu->regs.ecx = (cpu->regs.ecx & 0xffff0000u) | count;
++            } else count = --cpu->regs.ecx;
++            if (count != 0 && GET_ZF(cpu))
++                cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFFu;
+             break;
+         }
+         case 0xE2: {  /* LOOP */
+             i8 rel = (i8)read8(cpu, cpu->regs.eip++);
+-            cpu->regs.ecx--;
+-            if (cpu->regs.ecx != 0) {
+-                cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF;
+-            }
++            u32 count;
++            if(address_size_16){
++                count = ((cpu->regs.ecx & 0xffffu) - 1u) & 0xffffu;
++                cpu->regs.ecx = (cpu->regs.ecx & 0xffff0000u) | count;
++            } else count = --cpu->regs.ecx;
++            if (count != 0)
++                cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFFu;
+             break;
+         }
+         
+diff -ruN '--exclude=*.o' '--exclude=pc98_hle*' '--exclude=*.pre_*' /mnt/data/title_pkg_extract/pc98hle_vg2_title_chain_fixed/src/main.c /mnt/data/vg2_gameplay_fix/src/main.c
+--- /mnt/data/title_pkg_extract/pc98hle_vg2_title_chain_fixed/src/main.c	2026-07-12 00:25:47.000000000 +0000
++++ /mnt/data/vg2_gameplay_fix/src/main.c	2026-07-12 02:49:18.614650723 +0000
+@@ -4,6 +4,142 @@
+ #include <stdlib.h>
+ #include <ctype.h>
+ 
++
++
++typedef struct PC98SnapshotHeader {
++    char magic[8];
++    u32 version;
++    u32 pc98_size;
++    u32 mem_size;
++    s32 handle_file_index[16];
++} PC98SnapshotHeader;
++
++static int save_snapshot(const PC98 *m, const char *path){
++    if(!m || !path || !*path) return 0;
++    FILE *f=fopen(path,"wb");
++    if(!f){ perror("snapshot save"); return 0; }
++    PC98SnapshotHeader h;
++    memset(&h,0,sizeof(h));
++    memcpy(h.magic,"PC98ST1",7);
++    h.version=1;
++    h.pc98_size=(u32)sizeof(*m);
++    h.mem_size=PC98_MEM_SIZE;
++    for(unsigned i=0;i<16;i++){
++        h.handle_file_index[i]=-1;
++        if(m->dos_handles[i].used && m->dos_handles[i].file){
++            ptrdiff_t idx=m->dos_handles[i].file - m->hdi.files;
++            if(idx>=0 && idx<m->hdi.count) h.handle_file_index[i]=(s32)idx;
++        }
++    }
++    int ok=fwrite(&h,1,sizeof(h),f)==sizeof(h) &&
++           fwrite(m,1,sizeof(*m),f)==sizeof(*m) &&
++           fwrite(m->mem,1,PC98_MEM_SIZE,f)==PC98_MEM_SIZE;
++    fclose(f);
++    fprintf(stderr,"SNAPSHOT save %s %s\n",path,ok?"OK":"FAILED");
++    return ok;
++}
++
++static int load_snapshot(PC98 *m, const char *path){
++    if(!m || !path || !*path) return 0;
++    FILE *f=fopen(path,"rb");
++    if(!f){ perror("snapshot load"); return 0; }
++    PC98SnapshotHeader h;
++    PC98 *saved=NULL;
++    int ok=0;
++    if(fread(&h,1,sizeof(h),f)!=sizeof(h) || memcmp(h.magic,"PC98ST1",7)!=0 ||
++       h.version!=1 || h.pc98_size!=sizeof(*m) || h.mem_size!=PC98_MEM_SIZE) goto done;
++    saved=(PC98*)malloc(sizeof(*saved));
++    if(!saved || fread(saved,1,sizeof(*saved),f)!=sizeof(*saved)) goto done;
++    u8 *mem=m->mem;
++    SDL_Surface *screen=m->screen;
++    int scale=m->scale;
++    HDI live_hdi=m->hdi;
++    int live_mounted=m->hdi_mounted;
++    int live_from_host=m->hdi_from_host;
++    if(fread(mem,1,PC98_MEM_SIZE,f)!=PC98_MEM_SIZE) goto done;
++    *m=*saved;
++    m->mem=mem;
++    m->screen=screen;
++    m->scale=scale;
++    m->hdi=live_hdi;
++    m->hdi_mounted=live_mounted;
++    m->hdi_from_host=live_from_host;
++    m->cpu.memory=mem;
++    m->cpu.memory_size=PC98_MEM_SIZE;
++    m->cpu.port_read=pc98_port_read;
++    m->cpu.port_write=pc98_port_write;
++    m->cpu.mmio_read=pc98_mmio_read;
++    m->cpu.mmio_write=pc98_mmio_write;
++    m->cpu.interrupt_handler=pc98_interrupt;
++    for(unsigned i=0;i<16;i++){
++        if(h.handle_file_index[i]>=0 && h.handle_file_index[i]<m->hdi.count)
++            m->dos_handles[i].file=&m->hdi.files[h.handle_file_index[i]];
++        else
++            m->dos_handles[i].file=NULL;
++    }
++    ok=1;
++done:
++    free(saved);
++    fclose(f);
++    fprintf(stderr,"SNAPSHOT load %s %s\n",path,ok?"OK":"FAILED");
++    return ok;
++}
++
++typedef struct AutoKeyEvent {
++    unsigned start;
++    unsigned end;
++    char name[16];
++} AutoKeyEvent;
++
++static void apply_autokey(PC98 *m, const char *name){
++    if(strcmp(name,"RETURN")==0){ m->last_key_ascii='\r'; m->key_groups[3] |= 0x01; pc98_set_keycode(m,0x1c,1); }
++    else if(strcmp(name,"Z")==0){ pc98_set_keycode(m,0x29,1); }
++    else if(strcmp(name,"X")==0){ pc98_set_keycode(m,0x2a,1); }
++    else if(strcmp(name,"T")==0){ pc98_set_keycode(m,0x14,1); }
++    else if(strcmp(name,"F")==0){ pc98_set_keycode(m,0x20,1); }
++    else if(strcmp(name,"B")==0){ pc98_set_keycode(m,0x2d,1); }
++    else if(strcmp(name,"H")==0){ pc98_set_keycode(m,0x22,1); }
++    /* VG2's loaded control table maps player one to the numeric keypad. */
++    else if(strcmp(name,"KP8")==0 || strcmp(name,"P1UP")==0){ pc98_set_keycode(m,0x43,1); }
++    else if(strcmp(name,"KP4")==0 || strcmp(name,"P1LEFT")==0){ pc98_set_keycode(m,0x46,1); }
++    else if(strcmp(name,"KP2")==0 || strcmp(name,"P1DOWN")==0){ pc98_set_keycode(m,0x4b,1); }
++    else if(strcmp(name,"KP6")==0 || strcmp(name,"P1RIGHT")==0){ pc98_set_keycode(m,0x48,1); }
++    else if(strcmp(name,"UP")==0){ m->key_groups[7] |= 0x02; pc98_set_keycode(m,0x3a,1); }
++    else if(strcmp(name,"DOWN")==0){ m->key_groups[7] |= 0x01; pc98_set_keycode(m,0x3d,1); }
++    else if(strcmp(name,"LEFT")==0){ m->key_groups[7] |= 0x04; pc98_set_keycode(m,0x3b,1); }
++    else if(strcmp(name,"RIGHT")==0){ m->key_groups[7] |= 0x08; pc98_set_keycode(m,0x3c,1); }
++    else { m->last_key_ascii=' '; m->key_groups[6] |= 0x01; pc98_set_keycode(m,0x34,1); }
++}
++
++static unsigned parse_autokey_script(const char *spec, AutoKeyEvent *events, unsigned cap){
++    if(!spec || !*spec || !events || !cap) return 0;
++    char *copy=strdup(spec);
++    if(!copy) return 0;
++    unsigned count=0;
++    for(char *save=NULL,*tok=strtok_r(copy,",;",&save); tok && count<cap; tok=strtok_r(NULL,",;",&save)){
++        char *p1=strchr(tok,':');
++        if(!p1) continue;
++        *p1++=0;
++        char *p2=strchr(p1,':');
++        unsigned duration=4;
++        if(p2){ *p2++=0; duration=(unsigned)strtoul(p2,NULL,0); if(!duration) duration=1; }
++        unsigned start=(unsigned)strtoul(tok,NULL,0);
++        while(*p1 && isspace((unsigned char)*p1)) p1++;
++        size_t n=strlen(p1);
++        while(n && isspace((unsigned char)p1[n-1])) n--;
++        if(!n) continue;
++        events[count].start=start;
++        events[count].end=start+duration;
++        if(events[count].end < start) events[count].end=0xffffffffu;
++        if(n >= sizeof(events[count].name)) n=sizeof(events[count].name)-1;
++        for(size_t i=0;i<n;i++) events[count].name[i]=(char)toupper((unsigned char)p1[i]);
++        events[count].name[n]=0;
++        count++;
++    }
++    free(copy);
++    return count;
++}
++
+ static int has_ext_ci(const char *p, const char *ext){
+     const char *dot = strrchr(p, '.');
+     if(!dot) return 0;
+@@ -37,12 +173,22 @@
+     else if(guest){ if(!pc98_load_program(&m,guest)){ fprintf(stderr,"could not load %s; using built-in demo\n",guest); pc98_load_builtin_text_demo(&m); } }
+     else pc98_load_builtin_text_demo(&m);
+ 
++    const char *load_state=getenv("PC98_LOAD_STATE");
++    if(load_state && *load_state && !load_snapshot(&m,load_state)){
++        fprintf(stderr,"could not load snapshot %s\n",load_state);
++        pc98_destroy(&m);
++        return 1;
++    }
++
+     const char *ak = getenv("PC98_AUTOKEY_FRAME");
+     unsigned autokey_frame = ak ? (unsigned)strtoul(ak,0,0) : 0;
+     const char *ake = getenv("PC98_AUTOKEY_END_FRAME");
+     unsigned autokey_end_frame = ake ? (unsigned)strtoul(ake,0,0) : 0;
+     const char *autokey_name = getenv("PC98_AUTOKEY_NAME");
+     if(!autokey_name || !*autokey_name) autokey_name = "SPACE";
++    AutoKeyEvent autokey_events[128];
++    unsigned autokey_event_count = parse_autokey_script(getenv("PC98_AUTOKEY_SCRIPT"),
++                                                         autokey_events, 128);
+     const char *ib = getenv("PC98_INSN_BUDGET");
+     unsigned insn_budget = ib ? (unsigned)strtoul(ib,0,0) : 18000u;
+     int fast = getenv("PC98_FAST") != NULL;
+@@ -60,15 +206,17 @@
+     unsigned dump_start = ds ? (unsigned)strtoul(ds,0,0) : 0u;
+     const char *de = getenv("PC98_DUMP_END");
+     unsigned dump_end = de ? (unsigned)strtoul(de,0,0) : 0xffffffffu;
++    const char *save_state=getenv("PC98_SAVE_STATE");
++    const char *ssf=getenv("PC98_SAVE_STATE_FRAME");
++    unsigned save_state_frame=ssf ? (unsigned)strtoul(ssf,0,0) : 0xffffffffu;
++    int snapshot_saved=0;
+     while(m.running && frames < max_frames){
+         pc98_poll_input(&m);
+-        if(ak && frames >= autokey_frame && (!autokey_end_frame || frames < autokey_end_frame)){
+-            if(strcmp(autokey_name,"RETURN")==0){ m.last_key_ascii='\r'; m.key_groups[3] |= 0x01; }
+-            else if(strcmp(autokey_name,"UP")==0) m.key_groups[7] |= 0x02;
+-            else if(strcmp(autokey_name,"DOWN")==0) m.key_groups[7] |= 0x01;
+-            else if(strcmp(autokey_name,"LEFT")==0) m.key_groups[7] |= 0x04;
+-            else if(strcmp(autokey_name,"RIGHT")==0) m.key_groups[7] |= 0x08;
+-            else { m.last_key_ascii=' '; m.key_groups[6] |= 0x01; }
++        if(ak && frames >= autokey_frame && (!autokey_end_frame || frames < autokey_end_frame))
++            apply_autokey(&m, autokey_name);
++        for(unsigned ei=0; ei<autokey_event_count; ei++){
++            if(frames >= autokey_events[ei].start && frames < autokey_events[ei].end)
++                apply_autokey(&m, autokey_events[ei].name);
+         }
+         pc98_run_frame(&m,insn_budget);
+         if(frames >= render_start && (frames % render_every) == 0) pc98_render(&m);
+@@ -101,11 +249,15 @@
+             fprintf(stderr,"PROGRESS frame=%u cycles=%llu cs:ip=%04X:%04X halted=%d running=%d page=%u pitch=%u\n",
+                     frames,(unsigned long long)m.cpu.cycle_count,m.cpu.regs.cs,ip,m.cpu.halted,m.running,m.display_page_latched,m.gdc_display_pitch);
+         }
++        if(!snapshot_saved && save_state && *save_state && frames >= save_state_frame){
++            snapshot_saved=save_snapshot(&m,save_state);
++        }
+         if(!fast) SDL_Delay(16);
+         frames++;
+-        if(m.cpu.halted) break;
++        /* HLT is an interrupt wait state, not process termination.  The next
++           enabled CRTV IRQ wakes the CPU in pc98_raise_irq_vector(). */
+     }
+-    { u32 csbase=((u32)m.cpu.regs.cs)<<4; u16 ip=(m.cpu.regs.eip>=csbase && m.cpu.regs.eip<csbase+0x10000u)?(u16)(m.cpu.regs.eip-csbase):(u16)m.cpu.regs.eip; fprintf(stderr,"final cpu phys_eip=%08X cs:ip=%04X:%04X ds=%04X ss:sp=%04X:%04X ax=%04X bx=%04X cx=%04X dx=%04X halted=%d cycles=%llu crtv_armed=%u crtv_pending=%u\n",m.cpu.regs.eip,m.cpu.regs.cs,ip,m.cpu.regs.ds,m.cpu.regs.ss,(unsigned)(m.cpu.regs.esp&0xffff),(unsigned)(m.cpu.regs.eax&0xffff),(unsigned)(m.cpu.regs.ebx&0xffff),(unsigned)(m.cpu.regs.ecx&0xffff),(unsigned)(m.cpu.regs.edx&0xffff),m.cpu.halted,(unsigned long long)m.cpu.cycle_count,m.gdc_crtv_irq_armed,m.gdc_crtv_irq_pending); fprintf(stderr,"final eflags=%08X int0A=%04X:%04X d6=%04X\n",m.cpu.regs.eflags,m.int_vec_seg[0x0A],m.int_vec_off[0x0A],m.d6_seg); }
++    { u32 csbase=((u32)m.cpu.regs.cs)<<4; u16 ip=(m.cpu.regs.eip>=csbase && m.cpu.regs.eip<csbase+0x10000u)?(u16)(m.cpu.regs.eip-csbase):(u16)m.cpu.regs.eip; fprintf(stderr,"final cpu phys_eip=%08X cs:ip=%04X:%04X ds=%04X ss:sp=%04X:%04X ax=%04X bx=%04X cx=%04X dx=%04X halted=%d cycles=%llu crtv_armed=%u crtv_pending=%u\n",m.cpu.regs.eip,m.cpu.regs.cs,ip,m.cpu.regs.ds,m.cpu.regs.ss,(unsigned)(m.cpu.regs.esp&0xffff),(unsigned)(m.cpu.regs.eax&0xffff),(unsigned)(m.cpu.regs.ebx&0xffff),(unsigned)(m.cpu.regs.ecx&0xffff),(unsigned)(m.cpu.regs.edx&0xffff),m.cpu.halted,(unsigned long long)m.cpu.cycle_count,m.gdc_crtv_irq_armed,m.gdc_crtv_irq_pending); u32 ivt0a=0x0Au*4u; u16 int0a_off=(u16)(m.mem[ivt0a]|((u16)m.mem[ivt0a+1]<<8)); u16 int0a_seg=(u16)(m.mem[ivt0a+2]|((u16)m.mem[ivt0a+3]<<8)); fprintf(stderr,"final eflags=%08X int0A=%04X:%04X d6=%04X\n",m.cpu.regs.eflags,int0a_seg,int0a_off,m.d6_seg); }
+     if(dump){ pc98_render(&m); SDL_SaveBMP(m.screen, dump); }
+     const char *memdump = getenv("PC98_DUMP_MEM");
+     if(memdump){ FILE *mf=fopen(memdump,"wb"); if(mf){ fwrite(m.mem,1,PC98_MEM_SIZE,mf); fclose(mf); } }
+diff -ruN '--exclude=*.o' '--exclude=pc98_hle*' '--exclude=*.pre_*' /mnt/data/title_pkg_extract/pc98hle_vg2_title_chain_fixed/src/pc98/cgrom.c /mnt/data/vg2_gameplay_fix/src/pc98/cgrom.c
+--- /mnt/data/title_pkg_extract/pc98hle_vg2_title_chain_fixed/src/pc98/cgrom.c	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/vg2_gameplay_fix/src/pc98/cgrom.c	2026-07-12 02:04:35.402900801 +0000
+@@ -0,0 +1,292 @@
++#include "pc98/cgrom.h"
++#include <dlfcn.h>
++#include <iconv.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* This is deliberately a runtime FreeType binding.  The emulator does not
++   redistribute a host font and can still build on systems without FreeType
++   development headers.  If libfreetype or a Japanese font is unavailable,
++   deterministic ROM-like placeholder glyphs are returned instead. */
++typedef signed long FT_Long;
++typedef unsigned long FT_ULong;
++typedef signed long FT_Pos;
++typedef signed long FT_Fixed;
++typedef unsigned int FT_UInt;
++typedef int FT_Int;
++typedef short FT_Short;
++typedef unsigned short FT_UShort;
++typedef char FT_String;
++typedef int32_t FT_Int32;
++typedef uint32_t FT_Glyph_Format;
++typedef struct FT_LibraryRec_ *FT_Library;
++typedef struct FT_FaceRec_ *FT_Face;
++typedef struct FT_GlyphSlotRec_ *FT_GlyphSlot;
++typedef struct FT_SizeRec_ *FT_Size;
++typedef struct FT_CharMapRec_ *FT_CharMap;
++typedef struct FT_Generic_ { void *data; void (*finalizer)(void *); } FT_Generic;
++typedef struct FT_BBox_ { FT_Pos xMin, yMin, xMax, yMax; } FT_BBox;
++typedef struct FT_Vector_ { FT_Pos x, y; } FT_Vector;
++typedef struct FT_Bitmap_Size_ {
++    FT_Short height, width;
++    FT_Pos size, x_ppem, y_ppem;
++} FT_Bitmap_Size;
++typedef struct FT_Bitmap_ {
++    unsigned int rows, width;
++    int pitch;
++    unsigned char *buffer;
++    unsigned short num_grays;
++    unsigned char pixel_mode, palette_mode;
++    void *palette;
++} FT_Bitmap;
++typedef struct FT_Glyph_Metrics_ {
++    FT_Pos width, height;
++    FT_Pos horiBearingX, horiBearingY, horiAdvance;
++    FT_Pos vertBearingX, vertBearingY, vertAdvance;
++} FT_Glyph_Metrics;
++struct FT_FaceRec_ {
++    FT_Long num_faces, face_index, face_flags, style_flags, num_glyphs;
++    FT_String *family_name, *style_name;
++    FT_Int num_fixed_sizes;
++    FT_Bitmap_Size *available_sizes;
++    FT_Int num_charmaps;
++    FT_CharMap *charmaps;
++    FT_Generic generic;
++    FT_BBox bbox;
++    FT_UShort units_per_EM;
++    FT_Short ascender, descender, height;
++    FT_Short max_advance_width, max_advance_height;
++    FT_Short underline_position, underline_thickness;
++    FT_GlyphSlot glyph;
++    FT_Size size;
++    FT_CharMap charmap;
++};
++struct FT_GlyphSlotRec_ {
++    FT_Library library;
++    FT_Face face;
++    FT_GlyphSlot next;
++    FT_UInt glyph_index;
++    FT_Generic generic;
++    FT_Glyph_Metrics metrics;
++    FT_Fixed linearHoriAdvance, linearVertAdvance;
++    FT_Vector advance;
++    FT_Glyph_Format format;
++    FT_Bitmap bitmap;
++    FT_Int bitmap_left, bitmap_top;
++};
++
++typedef int (*PFN_FT_Init_FreeType)(FT_Library *);
++typedef int (*PFN_FT_New_Face)(FT_Library, const char *, FT_Long, FT_Face *);
++typedef int (*PFN_FT_Set_Pixel_Sizes)(FT_Face, FT_UInt, FT_UInt);
++typedef int (*PFN_FT_Load_Char)(FT_Face, FT_ULong, FT_Int32);
++typedef int (*PFN_FT_Done_Face)(FT_Face);
++typedef int (*PFN_FT_Done_FreeType)(FT_Library);
++
++enum {
++    FT_LOAD_RENDER = 1 << 2,
++    FT_LOAD_MONOCHROME = 1 << 12,
++    FT_LOAD_TARGET_MONO = 2 << 16,
++    FT_PIXEL_MODE_MONO = 1,
++    FT_PIXEL_MODE_GRAY = 2
++};
++
++static struct {
++    int attempted;
++    int ready;
++    void *so;
++    FT_Library library;
++    FT_Face face;
++    PFN_FT_Init_FreeType init;
++    PFN_FT_New_Face new_face;
++    PFN_FT_Set_Pixel_Sizes set_pixels;
++    PFN_FT_Load_Char load_char;
++    PFN_FT_Done_Face done_face;
++    PFN_FT_Done_FreeType done_library;
++    iconv_t eucjp_to_u32;
++    /* Each PC-98 code caches 16 left bytes followed by 16 right bytes. */
++    u8 *glyphs;
++    u8 *valid;
++    u8 *writable;
++} cg;
++
++static const u8 ank8[128][8] = {
++#include "pc98_font8x8.inc"
++};
++
++static void make_placeholder(u16 code, u8 out[32]) {
++    memset(out, 0, 32);
++    for (unsigned y = 1; y < 15; y++) {
++        u16 row = (y == 1 || y == 14) ? 0x7ffeu : 0x4002u;
++        if (y >= 4 && y <= 11) {
++            unsigned nib = (code >> ((11u - y) * 2u)) & 3u;
++            row |= (u16)(0x0180u << (nib * 3u));
++        }
++        out[y] = (u8)(row >> 8);
++        out[16 + y] = (u8)row;
++    }
++}
++
++static uint32_t jis_to_unicode(u16 code) {
++    /* NP2Kai stores the CG code byte order exactly this way before converting
++       it to JIS: the A1 byte is the internal high byte and A3 the low byte. */
++    u16 jis = (u16)((((code + 0x20u) & 0xffu) << 8) | (code >> 8));
++    u8 j1 = (u8)(jis >> 8), j2 = (u8)jis;
++    if (j1 < 0x21 || j1 > 0x7e || j2 < 0x21 || j2 > 0x7e) return 0;
++    if (cg.eucjp_to_u32 == (iconv_t)-1) return 0;
++    char inbuf[2] = {(char)(j1 | 0x80u), (char)(j2 | 0x80u)};
++    char outbuf[8] = {0};
++    char *in = inbuf, *out = outbuf;
++    size_t inleft = sizeof(inbuf), outleft = sizeof(outbuf);
++    (void)iconv(cg.eucjp_to_u32, NULL, NULL, NULL, NULL);
++    if (iconv(cg.eucjp_to_u32, &in, &inleft, &out, &outleft) == (size_t)-1)
++        return 0;
++    return (uint32_t)(u8)outbuf[0] |
++           ((uint32_t)(u8)outbuf[1] << 8) |
++           ((uint32_t)(u8)outbuf[2] << 16) |
++           ((uint32_t)(u8)outbuf[3] << 24);
++}
++
++static int open_face_path(const char *path) {
++    if (!path || !*path) return 0;
++    char *end = NULL;
++    long face_index = 0;
++    const char *idx = getenv("PC98_FONT_FACE_INDEX");
++    if (idx && *idx) {
++        face_index = strtol(idx, &end, 0);
++        if (end == idx) face_index = 0;
++    }
++    if (cg.new_face(cg.library, path, face_index, &cg.face) != 0) return 0;
++    if (cg.set_pixels(cg.face, 0, 16) != 0) {
++        cg.done_face(cg.face);
++        cg.face = NULL;
++        return 0;
++    }
++    fprintf(stderr, "CGROM: using host font %s (face %ld, %s)\n",
++            path, face_index,
++            cg.face->family_name ? cg.face->family_name : "unknown");
++    return 1;
++}
++
++static void cg_init(void) {
++    if (cg.attempted) return;
++    cg.attempted = 1;
++    cg.eucjp_to_u32 = (iconv_t)-1;
++    cg.glyphs = (u8 *)calloc(65536u, 32u);
++    cg.valid = (u8 *)calloc(65536u, 1u);
++    cg.writable = (u8 *)calloc(65536u, 1u);
++    if (!cg.glyphs || !cg.valid || !cg.writable) return;
++
++    const char *sonames[] = {"libfreetype.so.6", "libfreetype.so", NULL};
++    for (unsigned i = 0; sonames[i] && !cg.so; i++)
++        cg.so = dlopen(sonames[i], RTLD_LAZY | RTLD_LOCAL);
++    if (!cg.so) return;
++#define LOADSYM(field, name) do { \
++    *(void **)(&cg.field) = dlsym(cg.so, name); \
++    if (!cg.field) return; \
++} while (0)
++    LOADSYM(init, "FT_Init_FreeType");
++    LOADSYM(new_face, "FT_New_Face");
++    LOADSYM(set_pixels, "FT_Set_Pixel_Sizes");
++    LOADSYM(load_char, "FT_Load_Char");
++    LOADSYM(done_face, "FT_Done_Face");
++    LOADSYM(done_library, "FT_Done_FreeType");
++#undef LOADSYM
++    if (cg.init(&cg.library) != 0) return;
++    cg.eucjp_to_u32 = iconv_open("UTF-32LE", "EUC-JP");
++
++    const char *requested = getenv("PC98_FONT_PATH");
++    if (open_face_path(requested)) { cg.ready = 1; return; }
++    static const char *paths[] = {
++        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
++        "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
++        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
++        "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
++        NULL
++    };
++    for (unsigned i = 0; paths[i]; i++) {
++        if (open_face_path(paths[i])) { cg.ready = 1; return; }
++    }
++    fprintf(stderr, "CGROM: no Japanese host font found; using placeholders\n");
++}
++
++static void render_code(u16 code, u8 out[32]) {
++    memset(out, 0, 32);
++    if ((code & 0xff00u) == 0) {
++        unsigned ch = code & 0xffu;
++        if (ch < 128u) {
++            for (unsigned y = 0; y < 16; y++)
++                out[y] = ank8[ch][y >> 1];
++            return;
++        }
++    }
++    if (!cg.ready || !cg.face) {
++        make_placeholder(code, out);
++        return;
++    }
++    uint32_t cp;
++    if (code & 0xff00u) cp = jis_to_unicode(code);
++    else if ((code & 0xffu) >= 0xa1u && (code & 0xffu) <= 0xdfu)
++        cp = 0xff61u + ((code & 0xffu) - 0xa1u);
++    else cp = code & 0xffu;
++    if (!cp || cg.load_char(cg.face, cp,
++            FT_LOAD_RENDER | FT_LOAD_MONOCHROME | FT_LOAD_TARGET_MONO) != 0) {
++        make_placeholder(code, out);
++        return;
++    }
++    FT_GlyphSlot slot = cg.face->glyph;
++    FT_Bitmap *bm = &slot->bitmap;
++    /* A 16-pixel PC-98 cell uses a baseline near raster 14. */
++    int x0 = slot->bitmap_left;
++    int y0 = 14 - slot->bitmap_top;
++    for (unsigned sy = 0; sy < bm->rows; sy++) {
++        int dy = y0 + (int)sy;
++        if (dy < 0 || dy >= 16) continue;
++        int srcrow = bm->pitch >= 0 ? (int)sy : (int)bm->rows - 1 - (int)sy;
++        const u8 *row = bm->buffer + (size_t)srcrow * (size_t)(bm->pitch >= 0 ? bm->pitch : -bm->pitch);
++        for (unsigned sx = 0; sx < bm->width; sx++) {
++            int dx = x0 + (int)sx;
++            if (dx < 0 || dx >= 16) continue;
++            int on = 0;
++            if (bm->pixel_mode == FT_PIXEL_MODE_MONO)
++                on = (row[sx >> 3] & (0x80u >> (sx & 7u))) != 0;
++            else if (bm->pixel_mode == FT_PIXEL_MODE_GRAY)
++                on = row[sx] >= 128u;
++            if (on) out[(dx >= 8 ? 16 : 0) + dy] |= (u8)(0x80u >> (dx & 7));
++        }
++    }
++}
++
++u8 pc98_cgrom_read_byte(u16 code, u8 line, u8 right_half) {
++    cg_init();
++    if (!cg.glyphs || !cg.valid) return 0;
++    if (!cg.valid[code]) {
++        render_code(code, cg.glyphs + (size_t)code * 32u);
++        cg.valid[code] = 1;
++    }
++    return cg.glyphs[(size_t)code * 32u + (right_half ? 16u : 0u) + (line & 15u)];
++}
++
++void pc98_cgrom_write_byte(u16 code, u8 line, u8 right_half, u8 value) {
++    cg_init();
++    if (!cg.glyphs || !cg.valid || !cg.writable) return;
++    /* NP2Kai permits writes only to the PC-98 gaiji rows 56h/57h. */
++    if ((code & 0x007eu) != 0x0056u) return;
++    if (!cg.valid[code]) {
++        memset(cg.glyphs + (size_t)code * 32u, 0, 32u);
++        cg.valid[code] = 1;
++    }
++    cg.glyphs[(size_t)code * 32u + (right_half ? 16u : 0u) + (line & 15u)] = value;
++    cg.writable[code] = 1;
++}
++
++void pc98_cgrom_shutdown(void) {
++    if (!cg.attempted) return;
++    if (cg.face && cg.done_face) cg.done_face(cg.face);
++    if (cg.library && cg.done_library) cg.done_library(cg.library);
++    if (cg.eucjp_to_u32 != (iconv_t)-1) iconv_close(cg.eucjp_to_u32);
++    if (cg.so) dlclose(cg.so);
++    free(cg.glyphs); free(cg.valid); free(cg.writable);
++    memset(&cg, 0, sizeof(cg));
++}
+diff -ruN '--exclude=*.o' '--exclude=pc98_hle*' '--exclude=*.pre_*' /mnt/data/title_pkg_extract/pc98hle_vg2_title_chain_fixed/src/pc98/cgrom.h /mnt/data/vg2_gameplay_fix/src/pc98/cgrom.h
+--- /mnt/data/title_pkg_extract/pc98hle_vg2_title_chain_fixed/src/pc98/cgrom.h	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/vg2_gameplay_fix/src/pc98/cgrom.h	2026-07-12 01:59:34.857924500 +0000
+@@ -0,0 +1,12 @@
++#ifndef PC98_CGROM_H
++#define PC98_CGROM_H
++#include "types.h"
++
++/* PC-98 character-generator ROM data access.  The port state (code, line and
++   left/right selector) is owned by PC98; this module supplies the selected
++   glyph byte and a small writable-gaiji overlay. */
++u8 pc98_cgrom_read_byte(u16 code, u8 line, u8 right_half);
++void pc98_cgrom_write_byte(u16 code, u8 line, u8 right_half, u8 value);
++void pc98_cgrom_shutdown(void);
++
++#endif
+diff -ruN '--exclude=*.o' '--exclude=pc98_hle*' '--exclude=*.pre_*' /mnt/data/title_pkg_extract/pc98hle_vg2_title_chain_fixed/src/pc98/input.c /mnt/data/vg2_gameplay_fix/src/pc98/input.c
+--- /mnt/data/title_pkg_extract/pc98hle_vg2_title_chain_fixed/src/pc98/input.c	2026-07-12 00:25:47.000000000 +0000
++++ /mnt/data/vg2_gameplay_fix/src/pc98/input.c	2026-07-12 02:49:18.615044067 +0000
+@@ -1,26 +1,54 @@
+ #include "pc98/pc98.h"
+ #include <string.h>
+ 
++/* PC-98 BIOS keyboard state lives at physical 052Ah.  The ROM keyboard
++   IRQ handler indexes it by scan-code bits 6:3 and uses bits 2:0 as the
++   mask.  VG2 reads this bitmap directly instead of using INT 18h AH=04h. */
++#define PC98_BIOS_KEY_BITMAP 0x052Au
++#define PC98_BIOS_KEY_BYTES  16u
++
++void pc98_set_keycode(PC98 *m, u8 keycode, int down){
++    u32 index = (u32)((keycode >> 3) & 0x0f);
++    u8 mask = (u8)(1u << (keycode & 7));
++    u32 addr = PC98_BIOS_KEY_BITMAP + index;
++    if(addr >= PC98_MEM_SIZE) return;
++    if(down) m->mem[addr] |= mask;
++    else m->mem[addr] &= (u8)~mask;
++}
++
+ void pc98_poll_input(PC98 *m){
+     SDL_Event e;
+     memset(m->key_groups, 0, sizeof(m->key_groups));
++    memset(m->mem + PC98_BIOS_KEY_BITMAP, 0, PC98_BIOS_KEY_BYTES);
+     Uint8 *keys = SDL_GetKeyState(NULL);
+ 
+-    if(keys[SDLK_ESCAPE]) m->key_groups[0] |= 0x01;
+-    if(keys[SDLK_1])      m->key_groups[0] |= 0x02;
+-    if(keys[SDLK_2])      m->key_groups[0] |= 0x04;
+-    if(keys[SDLK_3])      m->key_groups[0] |= 0x08;
+-    if(keys[SDLK_0])      m->key_groups[1] |= 0x01;
+-    if(keys[SDLK_w])      m->key_groups[2] |= 0x01;
+-    if(keys[SDLK_RETURN]) m->key_groups[3] |= 0x01;
+-    if(keys[SDLK_s])      m->key_groups[3] |= 0x02;
+-    if(keys[SDLK_a])      m->key_groups[3] |= 0x04;
+-    if(keys[SDLK_d])      m->key_groups[3] |= 0x08;
+-    if(keys[SDLK_SPACE])  m->key_groups[6] |= 0x01;
+-    if(keys[SDLK_DOWN])   m->key_groups[7] |= 0x01;
+-    if(keys[SDLK_UP])     m->key_groups[7] |= 0x02;
+-    if(keys[SDLK_LEFT])   m->key_groups[7] |= 0x04;
+-    if(keys[SDLK_RIGHT])  m->key_groups[7] |= 0x08;
++    if(keys[SDLK_ESCAPE]){ m->key_groups[0] |= 0x01; pc98_set_keycode(m,0x00,1); }
++    if(keys[SDLK_1])     { m->key_groups[0] |= 0x02; pc98_set_keycode(m,0x01,1); }
++    if(keys[SDLK_2])     { m->key_groups[0] |= 0x04; pc98_set_keycode(m,0x02,1); }
++    if(keys[SDLK_3])     { m->key_groups[0] |= 0x08; pc98_set_keycode(m,0x03,1); }
++    if(keys[SDLK_0])     { m->key_groups[1] |= 0x01; pc98_set_keycode(m,0x0a,1); }
++    if(keys[SDLK_w])     { m->key_groups[2] |= 0x01; pc98_set_keycode(m,0x11,1); }
++    if(keys[SDLK_RETURN]){ m->key_groups[3] |= 0x01; pc98_set_keycode(m,0x1c,1); }
++    if(keys[SDLK_s])     { m->key_groups[3] |= 0x02; pc98_set_keycode(m,0x1e,1); }
++    if(keys[SDLK_a])     { m->key_groups[3] |= 0x04; pc98_set_keycode(m,0x1d,1); }
++    if(keys[SDLK_d])     { m->key_groups[3] |= 0x08; pc98_set_keycode(m,0x1f,1); }
++    /* Native VG/VG2 player-one keyboard layout.  These must be represented
++       in the BIOS bitmap because the game scans 052Ah directly. */
++    if(keys[SDLK_t])     { pc98_set_keycode(m,0x14,1); }
++    if(keys[SDLK_f])     { pc98_set_keycode(m,0x20,1); }
++    if(keys[SDLK_h])     { pc98_set_keycode(m,0x22,1); }
++    if(keys[SDLK_b])     { pc98_set_keycode(m,0x2d,1); }
++    if(keys[SDLK_z])     { pc98_set_keycode(m,0x29,1); }
++    if(keys[SDLK_x])     { pc98_set_keycode(m,0x2a,1); }
++    if(keys[SDLK_KP8])   { pc98_set_keycode(m,0x43,1); }
++    if(keys[SDLK_KP4])   { pc98_set_keycode(m,0x46,1); }
++    if(keys[SDLK_KP2])   { pc98_set_keycode(m,0x4b,1); }
++    if(keys[SDLK_KP6])   { pc98_set_keycode(m,0x48,1); }
++    if(keys[SDLK_SPACE]) { m->key_groups[6] |= 0x01; pc98_set_keycode(m,0x34,1); }
++    if(keys[SDLK_DOWN])  { m->key_groups[7] |= 0x01; pc98_set_keycode(m,0x3d,1); }
++    if(keys[SDLK_UP])    { m->key_groups[7] |= 0x02; pc98_set_keycode(m,0x3a,1); }
++    if(keys[SDLK_LEFT])  { m->key_groups[7] |= 0x04; pc98_set_keycode(m,0x3b,1); }
++    if(keys[SDLK_RIGHT]) { m->key_groups[7] |= 0x08; pc98_set_keycode(m,0x3c,1); }
+ 
+     while(SDL_PollEvent(&e)){
+         if(e.type == SDL_QUIT) m->running = 0;
+diff -ruN '--exclude=*.o' '--exclude=pc98_hle*' '--exclude=*.pre_*' /mnt/data/title_pkg_extract/pc98hle_vg2_title_chain_fixed/src/pc98/pc98.c /mnt/data/vg2_gameplay_fix/src/pc98/pc98.c
+--- /mnt/data/title_pkg_extract/pc98hle_vg2_title_chain_fixed/src/pc98/pc98.c	2026-07-12 00:25:47.000000000 +0000
++++ /mnt/data/vg2_gameplay_fix/src/pc98/pc98.c	2026-07-12 03:13:19.747914897 +0000
+@@ -1,4 +1,5 @@
+ #include "pc98/pc98.h"
++#include "pc98/cgrom.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -1183,6 +1184,7 @@
+ }
+ 
+ void pc98_destroy(PC98 *m){
++    pc98_cgrom_shutdown();
+ #ifndef USE_LOCAL_SDL_STUB
+     if(m->screen) SDL_FreeSurface(m->screen);
+ #endif
+@@ -1323,11 +1325,47 @@
+     for(unsigned i=0;i<65535;i++){ u8 c=m->mem[phys(seg,off+i)]; if(c=='$') break; pc98_text_putc(m,c); }
+ }
+ 
++static BOOL pc98_terminate_program(PC98 *m, CPUState *cpu, u8 exit_code){
++    const char *next_path = NULL;
++    if(ends_with_ci(m->program_path,"VG2OP.EXE")){
++        next_path = "VG2\\VG_MENU.EXE";
++    } else if(ends_with_ci(m->program_path,"VG_MENU.EXE")){
++        /* SHSW dispatch codes used by VG2's title menu. */
++        if(exit_code == 0) next_path = "VG2\\VG_CS.EXE";
++        else if(exit_code == 1) next_path = "VG2\\VG_VS.EXE";
++    } else if(ends_with_ci(m->program_path,"VG_CS.EXE")){
++        /* The resident launcher continues from character selection into the
++           pre-fight/portrait program.  Our destructive EXEC model must make
++           that parent transition explicitly. */
++        next_path = "VG2\\VG_KAO.EXE";
++    } else if(ends_with_ci(m->program_path,"VG_KAO.EXE")){
++        /* The pre-fight child returns to the resident launcher, which starts
++           the actual versus executable. */
++        if(exit_code == 0) next_path = "VG2\\VG_VS.EXE";
++    }
++    fprintf(stderr,"DOS terminate program=%s code=%u next=%s\n",
++            m->program_path, exit_code, next_path ? next_path : "(none)");
++    if(next_path){
++        HDIFile *next=m->hdi_mounted?hdi_find(&m->hdi,next_path):NULL;
++        if(next){
++            char previous[sizeof(m->program_path)];
++            snprintf(previous,sizeof(previous),"%s",m->program_path);
++            if(load_hdi_program_file(m,next->path,next)){
++                fprintf(stderr,"DOS terminate %s -> exec %s\n",previous,next->path);
++                return TRUE;
++            }
++        }
++        fprintf(stderr,"DOS chain target missing or failed: %s\n",next_path);
++    }
++    m->running=0; cpu->halted=true;
++    return TRUE;
++}
++
+ BOOL pc98_interrupt(CPUState *cpu, u8 vector){
+     PC98 *m=g_machine; if(!m) return FALSE;
+     if(getenv("PC98_TRACE_INTS")) fprintf(stderr,"INT %02X AX=%04X BX=%04X CX=%04X DX=%04X DS=%04X ES=%04X CS:IP=%04X:%04X\n", vector, (unsigned)(cpu->regs.eax&0xffff), (unsigned)(cpu->regs.ebx&0xffff), (unsigned)(cpu->regs.ecx&0xffff), (unsigned)(cpu->regs.edx&0xffff), cpu->regs.ds, cpu->regs.es, cpu->regs.cs, (unsigned)(cpu->regs.eip&0xffff));
+     switch(vector){
+-    case 0x20: m->running=0; cpu->halted=true; return TRUE;
++    case 0x20: return pc98_terminate_program(m,cpu,0);
+     case 0x21:
+         switch(ah(cpu)){
+         case 0x01: set_al(cpu, m->last_key_ascii ? m->last_key_ascii : 0); m->last_key_ascii = 0; set_cf(cpu,0); return TRUE;
+@@ -1352,7 +1390,7 @@
+         case 0x2c: cpu->regs.ecx=(cpu->regs.ecx&0xffff0000u)|0x1200; cpu->regs.edx&=0xffff0000u; set_cf(cpu,0); return TRUE;
+         case 0x2f: cpu->regs.es=m->dta_seg; cpu->regs.ebx=(cpu->regs.ebx&0xffff0000u)|m->dta_off; set_cf(cpu,0); return TRUE;
+         case 0x30: set_ax(cpu,0x0614); set_cf(cpu,0); return TRUE; /* NEC DOS 6.20-ish */
+-        case 0x35: { u8 vec=al(cpu); cpu->regs.es=m->int_vec_seg[vec]; cpu->regs.ebx=(cpu->regs.ebx&0xffff0000u)|m->int_vec_off[vec]; set_cf(cpu,0); return TRUE; }
++        case 0x35: { u8 vec=al(cpu); u32 ivt=(u32)vec*4u; u16 off=(u16)(m->mem[ivt]|((u16)m->mem[ivt+1]<<8)); u16 seg=(u16)(m->mem[ivt+2]|((u16)m->mem[ivt+3]<<8)); cpu->regs.es=seg; cpu->regs.ebx=(cpu->regs.ebx&0xffff0000u)|off; m->int_vec_seg[vec]=seg; m->int_vec_off[vec]=off; set_cf(cpu,0); return TRUE; }
+         case 0x3b: { char p[HDI_MAX_PATH]; dos_path_from_guest(m,p,sizeof(p),get_ds(cpu),get_dx(cpu)); if(p[0]) snprintf(m->cwd,sizeof(m->cwd),"%s",p); set_cf(cpu,0); return TRUE; }
+         case 0x47: { u32 dst=phys(get_ds(cpu),(u16)cpu->regs.esi); const char *c=m->cwd[0]?m->cwd:"VG2"; strncpy((char*)m->mem+dst,c,63); m->mem[dst+63]=0; set_cf(cpu,0); return TRUE; }
+         case 0x3d: { char p[HDI_MAX_PATH]; dos_path_from_guest(m,p,sizeof(p),get_ds(cpu),get_dx(cpu)); HDIFile*f=m->hdi_mounted?hdi_find(&m->hdi,p):NULL; int h=f?alloc_handle(m,f):-1; if(h<0){set_ax(cpu,2);set_cf(cpu,1);} else {set_ax(cpu,(u16)h);set_cf(cpu,0); fprintf(stderr,"DOS open %s -> %d\n",p,h);} return TRUE; }
+@@ -1388,23 +1426,7 @@
+         case 0x4e: { char p[HDI_MAX_PATH]; dos_path_from_guest(m,p,sizeof(p),get_ds(cpu),get_dx(cpu)); m->find_index=-1; for(int i=0;i<m->hdi.count;i++){ if(wildcard_match(p,m->hdi.files[i].path)){ m->find_index=i; fill_dta(m,&m->hdi.files[i]); set_cf(cpu,0); return TRUE; } } set_ax(cpu,18); set_cf(cpu,1); return TRUE; }
+         case 0x4f: { if(m->find_index>=0){ for(int i=m->find_index+1;i<m->hdi.count;i++){ if(m->hdi.files[i].path[0]){ m->find_index=i; fill_dta(m,&m->hdi.files[i]); set_cf(cpu,0); return TRUE; } } } set_ax(cpu,18); set_cf(cpu,1); return TRUE; }
+         case 0x4b: { char p[HDI_MAX_PATH], q[HDI_MAX_PATH]; dos_path_from_guest(m,p,sizeof(p),get_ds(cpu),get_dx(cpu)); resolve_exec_name(m,p,q,sizeof(q)); HDIFile*f=m->hdi_mounted?hdi_find(&m->hdi,q):NULL; if(f && load_hdi_program_file(m,q,f)){ set_ax(cpu,0); set_cf(cpu,0); } else { fprintf(stderr,"DOS exec failed: %s\n",q); set_ax(cpu,2); set_cf(cpu,1); } return TRUE; }
+-        case 0x4c:
+-            /* VG2OP is launched by SHSW and returns to that launcher before
+-               VG_MENU is started.  This HLE uses destructive EXEC rather than
+-               a full parent-PSP stack, so continue at the DOS process boundary
+-               with a clean child image instead of stopping after the opening. */
+-            if(ends_with_ci(m->program_path,"VG2OP.EXE")){
+-                HDIFile *menu=m->hdi_mounted?hdi_find(&m->hdi,"VG2\\VG_MENU.EXE"):NULL;
+-                if(menu){
+-                    char previous[sizeof(m->program_path)];
+-                    snprintf(previous,sizeof(previous),"%s",m->program_path);
+-                    if(load_hdi_program_file(m,menu->path,menu)){
+-                        fprintf(stderr,"DOS terminate %s -> exec %s\n",previous,menu->path);
+-                        return TRUE;
+-                    }
+-                }
+-            }
+-            m->running=0; cpu->halted=true; return TRUE;
++        case 0x4c: return pc98_terminate_program(m,cpu,al(cpu));
+         default: fprintf(stderr,"DOS INT21h AH=%02X not implemented at %04X:%04X\n", ah(cpu), cpu->regs.cs,(u16)cpu->regs.eip); cpu->halted=true; return TRUE;
+         }
+     case 0x16:
+@@ -1509,6 +1531,49 @@
+     }
+ }
+ 
++static void pc98_pic_non_specific_eoi(PC98 *m, unsigned which){
++    u8 isr = m->pic_isr[which & 1u];
++    if(!isr) return;
++    unsigned start = m->pic_priority[which & 1u] & 7u;
++    for(unsigned n=0;n<8;n++){
++        unsigned level=(start+n)&7u;
++        if(isr & (1u<<level)){
++            m->pic_isr[which & 1u] &= (u8)~(1u<<level);
++            break;
++        }
++    }
++}
++
++static void pc98_pic_command(PC98 *m, unsigned which, u8 v){
++    which &= 1u;
++    switch(v & 0x18u){
++    case 0x00: /* OCW2 */
++        if(v & 0x20u){
++            unsigned level;
++            if(v & 0x40u){
++                level=v&7u;
++                m->pic_isr[which] &= (u8)~(1u<<level);
++            } else {
++                pc98_pic_non_specific_eoi(m,which);
++                level=m->pic_priority[which];
++            }
++            if(v & 0x80u) m->pic_priority[which]=(u8)((level+1u)&7u);
++        }
++        break;
++    case 0x08: { /* OCW3: preserve RIS unless RR is explicitly set. */
++        u8 old=m->pic_ocw3[which];
++        if(!(v & 0x02u)) v=(u8)((v & ~0x01u) | (old & 0x01u));
++        if(!(v & 0x40u)) v=(u8)((v & ~0x20u) | (old & 0x20u));
++        m->pic_ocw3[which]=v;
++        break;
++    }
++    default: /* ICW1 */
++        m->pic_irr[which]=m->pic_isr[which]=m->pic_imr[which]=0;
++        m->pic_ocw3[which]=0; m->pic_priority[which]=0;
++        break;
++    }
++}
++
+ u32 pc98_port_read(u16 port, u32 size){
+     PC98 *m=g_machine; if(!m) return 0xff;
+     if(port >= 0x4A0 && port <= 0x4AF){
+@@ -1517,6 +1582,12 @@
+         return v;
+     }
+     switch(port){
++    case 0x00: return (m->pic_ocw3[0] & 0x01u) ? m->pic_isr[0] : m->pic_irr[0];
++    case 0x02: return m->pic_imr[0];
++    case 0x08: return (m->pic_ocw3[1] & 0x01u) ? m->pic_isr[1] : m->pic_irr[1];
++    case 0x0A: return m->pic_imr[1];
++    case 0xA9: return pc98_cgrom_read_byte(m->cgrom_code, m->cgrom_line,
++                                             m->cgrom_right_half);
+     case 0xA8: return m->pal_index;
+     case 0xAA: return m->palette[m->pal_index & 15][1]; /* green */
+     case 0xAC: return m->palette[m->pal_index & 15][0]; /* red */
+@@ -1537,12 +1608,22 @@
+         u32 raster = span ? (u32)((rel * total) / span) : 0u;
+         if(raster >= total) raster = total - 1u;
+         u8 status = 0x04; /* FIFO empty in this HLE subset. */
+-        if(raster >= active + vfp && raster < active + vfp + vs) status |= 0x20;
++        /* NP2Kai sets gdc.vsync at screenvsync (end of active display) and
++           clears it at screendisp (start of the next active display).  Thus
++           status bit 5 covers the full vertical blanking interval, not only
++           the narrow sync pulse. */
++        if(raster >= active) status |= 0x20;
+         return status;
+     }
+     case 0x7C: return m->grcg_mode;
+     case 0x7E: return m->grcg_tiles[(m->grcg_tile_counter - 1) & 3][0];
+     case 0x31: return 0;
++    /* YM2608/OPNA status and data ports.  Bit 7 of the status port is the
++       busy flag; an idle device must return it clear.  VG2's VSync handler
++       polls this before updating music, so returning the generic 0xff value
++       deadlocks the handler. */
++    case 0x188: case 0x288: return 0x00;
++    case 0x18A: case 0x28A: return 0x00;
+     case 0xA4: return m->display_page & 1u; /* display page */
+     case 0xA6: return m->access_page & 1u; /* CPU access page */
+     default: return 0xff;
+@@ -1573,6 +1654,10 @@
+         return;
+     }
+     switch(port){
++    case 0x00: pc98_pic_command(m,0,v); return;
++    case 0x02: m->pic_imr[0]=v; return;
++    case 0x08: pc98_pic_command(m,1,v); return;
++    case 0x0A: m->pic_imr[1]=v; return;
+     case 0x7C:
+         m->grcg_tile_counter = 0;
+         m->grcg_mode = v;
+@@ -1626,6 +1711,22 @@
+         m->vramop &= (u8)~(1u << VOP_ACCESS);
+         m->vramop |= (u8)((v & 1u) << VOP_ACCESS);
+         return;
++    case 0xA1:
++        m->cgrom_code = (u16)(((u16)v << 8) | (m->cgrom_code & 0x00ffu));
++        return;
++    case 0xA3:
++        m->cgrom_code = (u16)((m->cgrom_code & 0xff00u) | v);
++        return;
++    case 0xA5:
++        m->cgrom_line = v & 0x1fu;
++        /* NP2Kai: lr=((~dat)&0x20)<<6.  A5 bit 5 set selects the
++           left byte; clear selects the right byte. */
++        m->cgrom_right_half = (v & 0x20u) ? 0u : 1u;
++        return;
++    case 0xA9:
++        pc98_cgrom_write_byte(m->cgrom_code, m->cgrom_line,
++                              m->cgrom_right_half, v);
++        return;
+     case 0xA8:
+         pc98_scanout_render_to_current(m);
+         m->pal_index = v;
+@@ -1683,9 +1784,18 @@
+     m->mem[a] = (u8)v; m->mem[(a+1)&0xfffff] = (u8)(v >> 8);
+ }
+ 
++static void pc98_read_ivt_vector(const PC98 *m, u8 vec, u16 *seg, u16 *off){
++    u32 a = (u32)vec * 4u;
++    *off = (u16)(m->mem[a] | ((u16)m->mem[a+1] << 8));
++    *seg = (u16)(m->mem[a+2] | ((u16)m->mem[a+3] << 8));
++}
++
+ static int pc98_raise_irq_vector(PC98 *m, u8 vec){
+     CPUState *c = &m->cpu;
+-    if(!(c->regs.eflags & 0x200u) || c->halted) return 0;
++    u16 target_seg, target_off;
++    if(!(c->regs.eflags & 0x200u)) return 0;
++    pc98_read_ivt_vector(m, vec, &target_seg, &target_off);
++    if((target_seg == 0 && target_off == 0) || target_seg == 0xF000) return 0;
+     u16 off = (u16)(c->regs.eip - (((u32)c->regs.cs) << 4));
+     u16 seg = c->regs.cs;
+     u16 fl = (u16)c->regs.eflags;
+@@ -1693,14 +1803,18 @@
+     pc98_push16_irq(m, seg);
+     pc98_push16_irq(m, off);
+     c->regs.eflags &= ~(u32)0x300u;
+-    c->regs.cs = m->int_vec_seg[vec];
+-    c->regs.eip = phys(c->regs.cs, m->int_vec_off[vec]);
++    c->halted = false; /* maskable IRQ wakes a CPU stopped by HLT */
++    c->regs.cs = target_seg;
++    c->regs.eip = phys(target_seg, target_off);
++    if(vec == 0x0Au){
++        m->pic_irr[0] &= (u8)~0x04u;
++        m->pic_isr[0] |= 0x04u;
++    }
+     return 1;
+ }
+ 
+ static int pc98_try_deliver_crtv_irq(PC98 *m){
+     if(!m->gdc_crtv_irq_pending) return 0;
+-    if(m->int_vec_seg[0x0A] == 0xF000) return 0;
+     if(!pc98_raise_irq_vector(m, 0x0A)) return 0;
+     m->gdc_crtv_irq_pending = 0;
+     return 1;
+@@ -1723,8 +1837,11 @@
+     u32 vbp = m->gdc_display_vertical_back_porch ? m->gdc_display_vertical_back_porch : 25u;
+     u32 total = active + vfp + vs + vbp;
+     if(total < active + 1u) total = active + 40u;
+-    u32 sync_line = active + vfp;
+-    if(sync_line >= total) sync_line = active < total ? active : total - 1u;
++    /* NP2Kai raises CRTV at screenvsync, immediately after the active
++       display interval.  Vertical front/sync/back porch all belong to the
++       status-bit-5 blanking interval. */
++    u32 sync_line = active;
++    if(sync_line >= total) sync_line = total - 1u;
+     u64 delta = ((u64)span * sync_line) / total;
+     if(delta >= span) delta = span ? span - 1u : 0u;
+     return m->gdc_frame_start_cycle + delta;
+@@ -1754,6 +1871,7 @@
+     if(m->gdc_crtv_irq_armed){
+         m->gdc_crtv_irq_armed = 0;
+         m->gdc_crtv_irq_pending = 1;
++        m->pic_irr[0] |= 0x04u;
+         pc98_try_deliver_crtv_irq(m);
+     }
+ 
+@@ -1857,6 +1975,23 @@
+ }
+ 
+ int pc98_load_program_bytes(PC98*m,const char*name,const u8*buf,u32 len){
++    /* VG2's launcher, character-select, portrait, and versus executables
++       communicate through the resident INT D6 block.  A real DOS EXEC leaves
++       that resident allocation intact; the HLE's destructive child loader
++       used to clear it along with conventional memory, losing character and
++       input-mode selection before VG_VS started. */
++    u8 d6_state[0x800];
++    int preserve_d6 = 0;
++    /* A DOS child inherits the machine's graphics hardware.  Reset GDC/EGC
++       only for the first program loaded into a fresh emulator, not for EXEC
++       transitions between VG2 programs. */
++    int preserve_video_hardware = m->program_path[0] != 0;
++    u32 d6_addr = phys(m->d6_seg,0);
++    if(m->mem && d6_addr + sizeof(d6_state) <= PC98_MEM_SIZE &&
++       (m->mem[d6_addr+2] || m->mem[d6_addr+3])){
++        memcpy(d6_state,m->mem+d6_addr,sizeof(d6_state));
++        preserve_d6 = 1;
++    }
+     if(len<28)return 0;
+     if(!((buf[0]=='M'&&buf[1]=='Z')||(buf[0]=='Z'&&buf[1]=='M'))) return 0;
+     #define BH16(o) ((u16)(buf[(o)] | (buf[(o)+1]<<8)))
+@@ -1871,9 +2006,18 @@
+     memset(m->int_vec_off,0,sizeof(m->int_vec_off));
+     memset(m->int_vec_seg,0,sizeof(m->int_vec_seg));
+     install_default_interrupt_stubs(m);
+-    pc98_egc_reset(m); pc98_gdc_init(m);
++    if(!preserve_video_hardware){
++        pc98_egc_reset(m);
++        pc98_gdc_init(m);
++    } else {
++        fprintf(stderr,"DOS EXEC preserved GDC/EGC/page hardware for %s\n",name);
++    }
+     memset(m->dos_handles,0,sizeof(m->dos_handles));
+     pc98_dos_mem_reset(m,0x3000,m->d6_seg);
++    if(preserve_d6){
++        memcpy(m->mem+d6_addr,d6_state,sizeof(d6_state));
++        fprintf(stderr,"DOS EXEC preserved INT D6 resident block for %s\n",name);
++    }
+     m->dta_seg=0; m->dta_off=0x80; m->find_index=-1;
+     m->d7_exec_path[0]=0;
+     m->psp_seg=0x0050; m->load_seg=(u16)(m->psp_seg+0x10);
+diff -ruN '--exclude=*.o' '--exclude=pc98_hle*' '--exclude=*.pre_*' /mnt/data/title_pkg_extract/pc98hle_vg2_title_chain_fixed/src/pc98/pc98.h /mnt/data/vg2_gameplay_fix/src/pc98/pc98.h
+--- /mnt/data/title_pkg_extract/pc98hle_vg2_title_chain_fixed/src/pc98/pc98.h	2026-07-12 00:25:47.000000000 +0000
++++ /mnt/data/vg2_gameplay_fix/src/pc98/pc98.h	2026-07-12 02:00:08.284485964 +0000
+@@ -89,6 +89,11 @@
+     u8 palette[16][3];
+     u8 display_palette[16][3];
+     u8 pal_index;
++    /* PC-98 CGROM ports A1h/A3h/A5h/A9h.  A5 bit 5 selects the left
++       (set) or right (clear) byte of a 16x16 character row. */
++    u16 cgrom_code;
++    u8 cgrom_line;
++    u8 cgrom_right_half;
+     u8 key_groups[10];
+     u8 last_key_ascii;
+     HDI hdi;
+@@ -144,6 +149,14 @@
+     u8 gdc_crtv_irq_armed;
+     u8 gdc_crtv_irq_pending;
+ 
++    /* Minimal pair of PC-98 8259A PICs.  VG2's CRTV handler selects ISR
++       reads with OCW3=0Bh and sends non-specific EOI=20h. */
++    u8 pic_irr[2];
++    u8 pic_isr[2];
++    u8 pic_imr[2];
++    u8 pic_ocw3[2];
++    u8 pic_priority[2];
++
+     /* Per-raster scanout buffer.  This is the HLE analogue of DOSBox-X's
+        render-on-demand model: before visible state or VRAM changes, the
+        emulator renders all raster lines that would already have left the
+@@ -168,6 +181,7 @@
+ int pc98_load_zx0_picture(PC98 *m, const char *name);
+ void pc98_run_frame(PC98 *m, unsigned insn_budget);
+ void pc98_poll_input(PC98 *m);
++void pc98_set_keycode(PC98 *m, u8 keycode, int down);
+ void pc98_render(PC98 *m);
+ void pc98_scanout_begin_frame(PC98 *m);
+ void pc98_scanout_render_to_current(PC98 *m);
+diff -ruN '--exclude=*.o' '--exclude=pc98_hle*' '--exclude=*.pre_*' /mnt/data/title_pkg_extract/pc98hle_vg2_title_chain_fixed/src/pc98/render.c /mnt/data/vg2_gameplay_fix/src/pc98/render.c
+--- /mnt/data/title_pkg_extract/pc98hle_vg2_title_chain_fixed/src/pc98/render.c	2026-07-12 00:25:47.000000000 +0000
++++ /mnt/data/vg2_gameplay_fix/src/pc98/render.c	2026-07-12 03:38:49.944442724 +0000
+@@ -95,6 +95,11 @@
+ }
+ 
+ static int graphics_looks_320x200(PC98 *m){
++    /* CSRFORM LR>1 is the PC-98 200-line/double-scan graphics mode.  NP2Kai
++       still scans a 640-pixel line and advances the source address only once
++       per LR output rasters.  It is not VG2's native centred 320x200 CG mode,
++       even when SCROLL RAM contains multiple partitions. */
++    if(m->gdc_display_doublescan || m->gdc_display_row_height > 1u) return 0;
+     if(graphics_pram_active(m)) return !graphics_pram_full_width_window(m);
+     /* With no programmed partitions, the reset/canonical scanout is full
+        width.  VG2's centred CG path always installs non-canonical partitions. */
+@@ -164,13 +169,15 @@
+             if(!lines) lines = 0x400u;
+         }
+         unsigned local_line = gdc_y - part_line;
++        unsigned row_height = m->gdc_display_row_height ? m->gdc_display_row_height : 1u;
++        unsigned source_line = local_line / row_height;
+         unsigned scan_sad = sad;
+         if(centered_320x200){
+             unsigned pw = step_words ? step_words : 40u;
+             scan_sad -= scan_sad % pw;
+         }
+         for(unsigned xb=0; xb<blocks; xb++){
+-            unsigned idx = (((scan_sad + local_line * step_words) << 1) + xb) & (PC98_GFX_PLANE_STRIDE - 1u);
++            unsigned idx = (((scan_sad + source_line * step_words) << 1) + xb) & (PC98_GFX_PLANE_STRIDE - 1u);
+             /* PC-9801 graphics VRAM is planar: blue, red, green, intensity. */
+             u8 p0=page[0][idx];
+             u8 p1=page[1][idx];
+@@ -220,8 +227,10 @@
+     return graphics_partition_start_from(pram,0) == 0u && graphics_partition_lines_from(pram,0) >= 400u;
+ }
+ 
+-static int graphics_looks_320x200_from(const u8 pram[16], unsigned pitch){
++static int graphics_looks_320x200_from(const u8 pram[16], unsigned pitch,
++                                           unsigned row_height){
+     (void)pitch;
++    if(row_height > 1u) return 0;
+     if(graphics_pram_active_from(pram)) return !graphics_pram_full_width_window_from(pram,pitch);
+     return 0;
+ }
+@@ -233,13 +242,15 @@
+ static void render_graphics_line_state(PC98 *m, int y, u32 *dst,
+                                        const u8 pram[16], unsigned pitch,
+                                        unsigned active_words,
++                                       unsigned row_height,
+                                        u8 page_no,
+                                        u8 vram[2][4][PC98_GFX_PLANE_STRIDE],
+                                        u8 pal[16][3]){
+     for(unsigned x=0;x<PC98_GFX_W;x++) dst[x]=rgb32(m->screen,0,0,0);
+     if(!m->show_graphics) return;
+     u8 (*page)[PC98_GFX_PLANE_STRIDE] = vram[page_no & 1u];
+-    int centered_320x200 = graphics_looks_320x200_from(pram,pitch);
++    if(row_height == 0u) row_height = 1u;
++    int centered_320x200 = graphics_looks_320x200_from(pram,pitch,row_height);
+     int use_pram = graphics_pram_active_from(pram);
+     if(active_words == 0) active_words = 40u;
+     unsigned active_bytes = active_words * 2u;
+@@ -266,13 +277,14 @@
+         if(!lines) lines = 0x400u;
+     }
+     unsigned local_line = gdc_y - part_line;
++    unsigned source_line = local_line / row_height;
+     unsigned scan_sad = sad;
+     if(centered_320x200){
+         unsigned pw = step_words ? step_words : 40u;
+         scan_sad -= scan_sad % pw;
+     }
+     for(unsigned xb=0; xb<blocks; xb++){
+-        unsigned idx = (((scan_sad + local_line * step_words) << 1) + xb) & (PC98_GFX_PLANE_STRIDE - 1u);
++        unsigned idx = (((scan_sad + source_line * step_words) << 1) + xb) & (PC98_GFX_PLANE_STRIDE - 1u);
+         u8 p0=page[0][idx], p1=page[1][idx], p2=page[2][idx], p3=page[3][idx];
+         for(int b=0;b<8;b++){
+             int bit=7-b;
+@@ -284,13 +296,19 @@
+ }
+ 
+ static int graphics_needs_raster_history(const PC98 *m){
+-    /* NP2Kai renders the completed GDC display state at the display/vsync
+-       event.  Our lightweight per-raster history is only needed for VG2's
+-       non-canonical partition/scroll transitions.  Keeping it enabled for a
+-       normal SAD=0, 400-line screen exposes writes made just after our
+-       approximate frame boundary as a persistent one-raster tear at y=0.
+-       That line is not present in VRAM (a static render is clean), so it is a
+-       timing-model artefact rather than GDC/EGC output. */
++    /* NP2Kai renders graphics from the completed GDC state at the display/
++       vsync event.  Keep lightweight raster history only for VG2's 1:1
++       partition transitions, where it is needed for wipes and split CGs.
++
++       Do not use the approximate per-raster clock in LR/double-scan modes.
++       VG_VS changes the scroll SAD and display page at vertical blank.  The
++       approximation can otherwise place that latch between the two output
++       rasters belonging to one source row, producing a single odd scanline
++       from the next page/scroll position.  Frame-latching the completed state
++       also matches NP2Kai's makegrph path, whose LR counter advances VRAM only
++       after the whole repeated-raster group has been emitted. */
++    unsigned row_height = m->gdc_row_height ? m->gdc_row_height : 1u;
++    if(row_height > 1u || m->gdc_doublescan) return 0;
+     if(!graphics_pram_active_from(m->gdc_param_ram)) return 0;
+     return !graphics_pram_full_width_window_from(m->gdc_param_ram,
+                                                   m->gdc_pitch ? m->gdc_pitch : 40u);
+@@ -329,6 +347,7 @@
+         render_graphics_line_state(m, m->scanout_lines_done, m->scanout_rgb[m->scanout_lines_done],
+                                    m->gdc_param_ram, m->gdc_pitch ? m->gdc_pitch : 40u,
+                                    m->gdc_active_display_words ? m->gdc_active_display_words : 80u,
++                                   m->gdc_row_height ? m->gdc_row_height : 1u,
+                                    m->display_page & 1u, m->gfx_vram, m->palette);
+         m->scanout_lines_done++;
+     }
+@@ -340,6 +359,7 @@
+         render_graphics_line_state(m, m->scanout_lines_done, m->scanout_rgb[m->scanout_lines_done],
+                                    m->gdc_param_ram, m->gdc_pitch ? m->gdc_pitch : 40u,
+                                    m->gdc_active_display_words ? m->gdc_active_display_words : 80u,
++                                   m->gdc_row_height ? m->gdc_row_height : 1u,
+                                    m->display_page & 1u, m->gfx_vram, m->palette);
+         m->scanout_lines_done++;
+     }

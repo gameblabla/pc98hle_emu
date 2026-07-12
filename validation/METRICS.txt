@@ -1,0 +1,6 @@
+Same-script pre-fix capture: 141 frames; 2 frames with unequal LR=2 pairs.
+  shot0125.bmp: 50 pixels, logical pair 164, output rasters 328/329, x=131..447
+  shot0395.bmp: 7 pixels, logical pair 183, output rasters 366/367, x=580..586
+Same-script post-fix capture: 141 frames; 0 unequal LR=2 pairs; exit 0.
+Long post-fix stress capture: 181 frames over 1801 emulated frames; 0 unequal LR=2 pairs; exit 0; halted=0.
+Portable post-fix capture: 71 frames over 701 emulated frames; 0 unequal LR=2 pairs; exit 0; halted=0.

@@ -1,0 +1,29 @@
+--- /mnt/data/vg2_gameplay_fix/src/pc98/render.c.pre_doublescan_frame_latch	2026-07-12 03:38:48.270345012 +0000
++++ /mnt/data/vg2_gameplay_fix/src/pc98/render.c	2026-07-12 03:38:49.944442724 +0000
+@@ -296,13 +296,19 @@
+ }
+ 
+ static int graphics_needs_raster_history(const PC98 *m){
+-    /* NP2Kai renders the completed GDC display state at the display/vsync
+-       event.  Our lightweight per-raster history is only needed for VG2's
+-       non-canonical partition/scroll transitions.  Keeping it enabled for a
+-       normal SAD=0, 400-line screen exposes writes made just after our
+-       approximate frame boundary as a persistent one-raster tear at y=0.
+-       That line is not present in VRAM (a static render is clean), so it is a
+-       timing-model artefact rather than GDC/EGC output. */
++    /* NP2Kai renders graphics from the completed GDC state at the display/
++       vsync event.  Keep lightweight raster history only for VG2's 1:1
++       partition transitions, where it is needed for wipes and split CGs.
++
++       Do not use the approximate per-raster clock in LR/double-scan modes.
++       VG_VS changes the scroll SAD and display page at vertical blank.  The
++       approximation can otherwise place that latch between the two output
++       rasters belonging to one source row, producing a single odd scanline
++       from the next page/scroll position.  Frame-latching the completed state
++       also matches NP2Kai's makegrph path, whose LR counter advances VRAM only
++       after the whole repeated-raster group has been emitted. */
++    unsigned row_height = m->gdc_row_height ? m->gdc_row_height : 1u;
++    if(row_height > 1u || m->gdc_doublescan) return 0;
+     if(!graphics_pram_active_from(m->gdc_param_ram)) return 0;
+     return !graphics_pram_full_width_window_from(m->gdc_param_ram,
+                                                   m->gdc_pitch ? m->gdc_pitch : 40u);
