@@ -23,6 +23,11 @@ the unmodified binary.
   segment-override prefixes all resolve through this cache in protected mode.
 - Added instructions used by the DJGPP crt0 and Quake: `LAR`/`LSL` (0F 02/03),
   `PUSH/POP FS/GS` (0F A0/A1/A8/A9), `SHLD`/`SHRD` (0F A4/A5/AC/AD).
+- `flat_mmio` flag: for the flat DJGPP program the legacy PC-98 planar graphics
+  MMIO window (0xA8000-0xC0000, 0xE0000-0xE8000) is treated as ordinary program
+  RAM, because Quake's `.text` occupies that linear range. Routing it through
+  the graphics MMIO handler returned zeros and derailed execution. Only the PEGC
+  control registers at 0xE0100/0xE0102 remain memory-mapped in this mode.
 
 ### x87 FPU (`src/cpu/fpu.c`, `fpu.h`)
 - Full replacement of the previous stub, backed by host `long double` (80-bit
@@ -30,6 +35,11 @@ the unmodified binary.
   fast framebuffer blit) stay exact. Covers loads/stores (m32/m64/m80/int),
   arithmetic and its reverse/pop forms, compares, transcendentals, control-word
   and status-word ops, and rounding per the control word.
+- The `DC`/`DE` register-form escapes honour the x87 encoding quirk that swaps
+  `FSUB`↔`FSUBR` and `FDIV`↔`FDIVR` (the destination is `ST(i)`, not `ST(0)`).
+  Without this, DJGPP's `_ldtoa` long-double digit loop oscillated instead of
+  converging and `printf("%f")` emitted thousands of `0` digits, overflowing a
+  guest stack buffer (first tripped by the `"%4.1f megabyte heap"` line).
 
 ### DJGPP/DPMI/DOS HLE (`src/pc98/pc98.c`)
 - `pc98_load_djgpp()` detects the go32 stub + i386 COFF, loads sections flat at
@@ -57,10 +67,20 @@ the unmodified binary.
 
 ## Status
 
-`qslow.exe` boots the Quake engine: it enters protected mode, runs the DJGPP
-crt0, mounts `id1/pak0.pak` (339 files), initializes the console and prints the
-banner, then proceeds into texture/palette load and video init. Work continues
-toward a fully rendered frame.
+`qslow.exe` boots the Quake engine end-to-end and **renders through PEGC**: it
+enters protected mode, runs the DJGPP crt0, mounts `id1/pak0.pak` (339 files),
+loads the palette/colormap, allocates the surface cache, executes `quake.rc` /
+`default.cfg`, enters the demo loop, and loads the first demo map
+(`maps/e1m3.bsp`, "the Necropolis"). The console and id logo are displayed at
+640×400×8 via the 256-colour linear framebuffer (see
+`validation/qslow_console.png`). The software 3D renderer runs (textured-span
+and masked-blit paths execute against the offscreen view buffer).
+
+Known limitation: interactive/demo 3D playback does not advance — the client's
+demo/signon message processing stalls after the map loads, so the world state
+stays frozen and the console never retracts. The emulator's frame pacing (PEGC
+vsync on port 0xA0) and blit path are correct; the stall is inside Quake's demo
+parse and needs further instruction-level bisection of `CL_ParseServerMessage`.
 
 ## Running
 
