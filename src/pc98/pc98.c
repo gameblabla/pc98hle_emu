@@ -1,5 +1,6 @@
 #include "pc98/pc98.h"
 #include "pc98/cgrom.h"
+#include "cpu/fpu.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1015,12 +1016,21 @@ static void pc98_grcg_write(PC98 *m, u32 addr, u32 value, unsigned size){
 
 u32 pc98_mmio_read(u32 addr, u32 size){
     PC98 *m=g_machine; if(!m) return 0xFFFFFFFFu;
+    if(m->djgpp_mode){
+        if(addr==0xE0100u) return m->pegc_pixelmode;
+        if(addr==0xE0102u) return m->pegc_fb_enable;
+    }
     if(VRAMOP_EGC_ACTIVE(m)) return pc98_egc_read(m,addr,size);
     return pc98_grcg_read(m,addr,size);
 }
 
 void pc98_mmio_write(u32 addr, u32 value, u32 size){
     PC98 *m=g_machine; if(!m) return;
+    if(m->djgpp_mode){
+        /* PEGC control MMIO in the E-segment window. */
+        if(addr==0xE0100u){ m->pegc_pixelmode=(u8)(value&1u); return; } /* 0=packed,1=plane */
+        if(addr==0xE0102u){ m->pegc_fb_enable=(u8)(value&1u); return; } /* linear FB enable */
+    }
     /* Render-on-demand must also happen on VRAM writes.  Without this, data
        written after a raster has theoretically been scanned out can leak
        backward into already-visible lines when pc98_render() samples the final
@@ -1238,7 +1248,25 @@ static void setup_psp_fcb(PC98 *m, const char *tail){
 }
 
 
+/* Detect a DJGPP/go32 executable: an MZ stub followed by an i386 COFF
+   (magic 0x014C) with a ZMAGIC (0x010B) a.out header at the stub's end. */
+static int is_djgpp_exe(const char *path, long *coff_off){
+    FILE *f=fopen(path,"rb"); if(!f) return 0;
+    u8 h[0x40]={0};
+    if(fread(h,1,0x40,f)<0x40 || h[0]!='M' || h[1]!='Z'){ fclose(f); return 0; }
+    unsigned e_cblp=h[2]|(h[3]<<8), e_cp=h[4]|(h[5]<<8);
+    long mz=(long)e_cp*512; if(e_cblp) mz-=(512-(long)e_cblp);
+    u8 c[24]={0};
+    if(fseek(f,mz,SEEK_SET)!=0 || fread(c,1,24,f)<24){ fclose(f); return 0; }
+    fclose(f);
+    unsigned coffmagic=c[0]|(c[1]<<8), aout=c[20]|(c[21]<<8);
+    if(coffmagic==0x014C && aout==0x010B){ if(coff_off)*coff_off=mz; return 1; }
+    return 0;
+}
+
 int pc98_load_program(PC98 *m, const char *path){
+    long coff_off=0;
+    if(is_djgpp_exe(path,&coff_off)) return pc98_load_djgpp(m,path);
     FILE *f=fopen(path,"rb"); if(!f) return 0; u8 sig[2]={0}; fread(sig,1,2,f); fclose(f);
     if((sig[0]=='M' && sig[1]=='Z') || (sig[0]=='Z' && sig[1]=='M')) return pc98_load_mz_exe(m,path);
     return pc98_load_com(m,path);
@@ -1361,8 +1389,345 @@ static BOOL pc98_terminate_program(PC98 *m, CPUState *cpu, u8 exit_code){
     return TRUE;
 }
 
+/* =====================================================================
+   DJGPP / go32 (CWSDPMI) high-level emulation for the PC-9821 Quake port.
+
+   The real-mode go32 stub and embedded CWSDPMI are NOT executed.  Instead the
+   COFF payload is loaded into a flat, identity-mapped 32-bit address space
+   (all segment bases 0) and the DPMI/DOS services the DJGPP C runtime calls
+   are serviced directly.  See docs/DJGPP_HLE.md.
+   ===================================================================== */
+
+/* Flat-memory accessors (linear == pointer in the identity model). */
+static inline u32 djm_r32(PC98 *m, u32 a){ a&=(PC98_MEM_SIZE-1); return m->mem[a]|(m->mem[a+1]<<8)|(m->mem[a+2]<<16)|((u32)m->mem[a+3]<<24); }
+static inline u16 djm_r16(PC98 *m, u32 a){ a&=(PC98_MEM_SIZE-1); return (u16)(m->mem[a]|(m->mem[a+1]<<8)); }
+static inline void djm_w32(PC98 *m, u32 a, u32 v){ a&=(PC98_MEM_SIZE-1); m->mem[a]=v&255; m->mem[a+1]=(v>>8)&255; m->mem[a+2]=(v>>16)&255; m->mem[a+3]=(v>>24)&255; }
+static inline void djm_w16(PC98 *m, u32 a, u16 v){ a&=(PC98_MEM_SIZE-1); m->mem[a]=v&255; m->mem[a+1]=(v>>8)&255; }
+
+/* DJGPP flat address-space layout (linear == pointer).  The program image
+   occupies ~0x18a8..0x2b8400, so conventional structures must live either in
+   the sub-0x18a8 null-guard (segment-addressable, for the DOS transfer buffer)
+   or above the framebuffer (the info block, reached via an FS descriptor). */
+#define DJ_STACK_TOP   0x00E00000u   /* 14 MiB; heap grows up to here, LFB at 15 MiB */
+#define DJ_HEAP_BASE   0x00300000u   /* DPMI 0501 linear blocks grow from 3 MiB */
+#define DJ_HEAP_TOP    0x00E00000u
+#define DJ_CONV_BASE   0x00001800u   /* DPMI 0100 conventional bump (null-guard) */
+#define DJ_CONV_TOP    0x000018A8u
+
+static u16 g_dj_next_sel = 0x00C8;   /* next free LDT selector value (index 0x19) */
+
+static u16 dj_alloc_sel(PC98 *m, u32 base, u32 limit, u16 ar){
+    u16 sel = g_dj_next_sel; g_dj_next_sel += 8;
+    u32 idx = (sel>>3)&0x1FFFu;
+    m->cpu.desc[idx].base=base; m->cpu.desc[idx].limit=limit; m->cpu.desc[idx].ar=ar; m->cpu.desc[idx].present=1;
+    return sel;
+}
+
+int pc98_load_djgpp(PC98 *m, const char *path){
+    long coff_off=0;
+    if(!is_djgpp_exe(path,&coff_off)) return 0;
+    FILE *f=fopen(path,"rb"); if(!f) return 0;
+    fseek(f,0,SEEK_END); long fsz=ftell(f);
+    u8 *img=(u8*)malloc((size_t)fsz); if(!img){ fclose(f); return 0; }
+    fseek(f,0,SEEK_SET); if(fread(img,1,(size_t)fsz,f)!=(size_t)fsz){ free(img); fclose(f); return 0; }
+    fclose(f);
+
+    u8 *coff = img + coff_off;
+    unsigned nscns = coff[2]|(coff[3]<<8);
+    unsigned optsz = coff[16]|(coff[17]<<8);
+    u8 *aout = coff+20;
+    u32 entry = aout[16]|(aout[17]<<8)|(aout[18]<<16)|((u32)aout[19]<<24);
+    u8 *scn = coff+20+optsz;
+    u32 image_end = 0;
+    for(unsigned i=0;i<nscns;i++){
+        u8 *s=scn+i*40;
+        u32 vaddr=s[12]|(s[13]<<8)|(s[14]<<16)|((u32)s[15]<<24);
+        u32 size =s[16]|(s[17]<<8)|(s[18]<<16)|((u32)s[19]<<24);
+        u32 scnptr=s[20]|(s[21]<<8)|(s[22]<<16)|((u32)s[23]<<24);
+        u32 flags =s[36]|(s[37]<<8)|(s[38]<<16)|((u32)s[39]<<24);
+        if(vaddr+size > PC98_MEM_SIZE){ free(img); return 0; }
+        if(flags & 0x80u){ /* STYP_BSS */ memset(m->mem+vaddr,0,size); }
+        else if(scnptr && (long)(coff_off+scnptr+size) <= fsz){ memcpy(m->mem+vaddr, img+coff_off+scnptr, size); }
+        if(vaddr+size > image_end) image_end=vaddr+size;
+    }
+    free(img);
+
+    /* Program break for sbrk-style growth begins just past the image. */
+    m->djgpp_brk = (image_end + 0xFFFu) & ~0xFFFu;
+    m->dpmi_lin_next = DJ_HEAP_BASE;
+    m->dpmi_conv_next = DJ_CONV_BASE;
+    for(int i=0;i<32;i++) m->djgpp_files[i]=NULL;
+
+    /* Flat code/data selectors, base 0, limit 4GB. */
+    memset(m->cpu.desc, 0, sizeof(m->cpu.desc));
+    g_dj_next_sel = 0x00C8;
+    u16 sel_code = dj_alloc_sel(m, 0, 0xFFFFFFFFu, 0xC09Bu);
+    u16 sel_data = dj_alloc_sel(m, 0, 0xFFFFFFFFu, 0xC093u);
+    u16 sel_dos  = dj_alloc_sel(m, 0, 0xFFFFFFFFu, 0x0093u);   /* _dos_ds: base 0, 4GB */
+
+    /* go32 info block, accessed by the DJGPP crt0 through FS.  Placed above the
+       framebuffer (16 MiB) so it never collides with the program image; FS gets
+       a descriptor whose base is the info block, so fs:[off] reaches it.
+       The DOS transfer buffer and PSP live in the sub-0x18a8 null-guard so they
+       are real-mode-segment addressable for INT 21h reflection. */
+    #define DJ_INFO_LIN 0x01000000u
+    #define DJ_STUB_LIN 0x01000100u
+    #define DJ_PSP_LIN  0x00000400u   /* conventional, seg 0x0040 */
+    #define DJ_XFER_LIN 0x00000800u   /* conventional, seg 0x0080, 4 KiB */
+    u16 sel_fs = dj_alloc_sel(m, DJ_INFO_LIN, 0x0000FFFFu, 0x0093u);
+    memset(m->mem+DJ_INFO_LIN, 0, 0x1000);
+    djm_w32(m, DJ_INFO_LIN+0x00, 0x28);
+    djm_w32(m, DJ_INFO_LIN+0x04, 0x000A0000u);   /* primary text VRAM */
+    djm_w32(m, DJ_INFO_LIN+0x0C, DJ_XFER_LIN);
+    djm_w32(m, DJ_INFO_LIN+0x10, 0x00001000u);   /* transfer buffer size 4 KiB */
+    djm_w32(m, DJ_INFO_LIN+0x14, 0x00080000u);   /* stack size 512 KiB */
+    m->mem[DJ_INFO_LIN+0x18]=0x08; m->mem[DJ_INFO_LIN+0x19]=0x70;
+    djm_w16(m, DJ_INFO_LIN+0x1A, sel_dos);
+    djm_w32(m, DJ_INFO_LIN+0x1C, DJ_STACK_TOP);  /* sbrk memory top (14 MiB) */
+    djm_w32(m, DJ_INFO_LIN+0x20, DJ_PSP_LIN);
+    djm_w16(m, DJ_INFO_LIN+0x24, 4);             /* run mode = DPMI */
+    djm_w16(m, DJ_INFO_LIN+0x26, 0x005A);
+    memcpy(m->mem+DJ_STUB_LIN, "go32stub, v 2.02", 16);
+    djm_w32(m, DJ_STUB_LIN+0x10, 0x30); djm_w32(m, DJ_STUB_LIN+0x14, 0x40000);
+    djm_w32(m, DJ_STUB_LIN+0x20, 0x1000);
+    memset(m->mem+DJ_PSP_LIN, 0, 0x100);
+    m->mem[DJ_PSP_LIN+0]=0xCD; m->mem[DJ_PSP_LIN+1]=0x20; m->mem[DJ_PSP_LIN+0x80]=0; m->mem[DJ_PSP_LIN+0x81]=0x0D;
+    m->dpmi_conv_next = DJ_CONV_BASE;
+    /* Initial program break for the crt0 sbrk (global at .data 0x102ED6). */
+    djm_w32(m, 0x00102ED6u, m->djgpp_brk);
+
+    CPUState *c=&m->cpu;
+    i386_reset(c);
+    c->real_mode=false; c->protected_mode=true; c->paging_enabled=false;
+    memset(&c->regs,0,sizeof(c->regs));
+    c->regs.cs=sel_code;
+    c->regs.ds=c->regs.es=c->regs.ss=sel_data;
+    c->regs.fs=sel_fs; c->regs.gs=0;
+    c->regs.eip=entry;
+    c->regs.esp=DJ_STACK_TOP;
+    c->regs.eflags=0x00000202u;
+    c->regs.cr0 |= 1u; /* PE */
+    c->halted=false;
+    fpu_reset(c);
+
+    m->djgpp_mode=1;
+    m->running=1;
+    m->show_graphics=1;
+    set_asset_dir(m, path);
+    fprintf(stderr,"DJGPP loaded %s: entry=%08X image_end=%08X cs=%04X ds=%04X esp=%08X\n",
+            path, entry, image_end, sel_code, sel_data, c->regs.esp);
+    return 1;
+}
+
+/* ---- DJGPP DOS (INT 21h) file I/O over the host filesystem ---- */
+static void dj_dospath(const char *in, char *out, size_t cap){
+    /* Map a DOS path (optional drive, backslashes) to a host-relative path. */
+    const char *p=in;
+    if(p[0] && p[1]==':') p+=2;               /* strip drive letter */
+    while(*p=='/'||*p=='\\') p++;             /* strip leading slashes */
+    size_t j=0;
+    for(; *p && j+1<cap; p++) out[j++] = (*p=='\\') ? '/' : *p;
+    out[j]=0;
+    if(!out[0]){ snprintf(out,cap,"."); }
+}
+static int dj_new_handle(PC98 *m){ for(int i=5;i<32;i++) if(!m->djgpp_files[i]) return i; return -1; }
+
+/* A register view usable by both direct INT 21h and DPMI 0300 reflected calls. */
+typedef struct { u32 eax,ebx,ecx,edx,esi,edi; u16 ds,es; u32 ds_base,es_base,dsdx_lin; int carry; } DJRegs;
+
+/* Copy a NUL-terminated DOS path from guest linear address into out[]. */
+static void dj_readpath(PC98 *m, u32 lin, char *out, size_t cap){
+    size_t j=0; while(j+1<cap){ u8 ch=m->mem[(lin+j)&(PC98_MEM_SIZE-1)]; if(!ch)break; out[j++]=(char)ch; } out[j]=0;
+}
+
+static void dj_dos21(PC98 *m, DJRegs *r){
+    u8 ah=(u8)(r->eax>>8);
+    r->carry=0;
+    switch(ah){
+    case 0x19: r->eax=(r->eax&0xFFFFFF00u)|2u; break;               /* current drive = C: */
+    case 0x25: break;                                              /* set int vector: ignore */
+    case 0x30: r->eax=(r->eax&0xFFFF0000u)|0x0A07u; break;         /* DOS 7.10 */
+    case 0x35: r->ebx=0; r->es=0; break;                           /* get int vector: null */
+    case 0x2A: r->eax=(r->eax&0xFFFF0000u)|0x07E9u; r->ecx=(r->ecx&0xFFFF0000u)|0x051Eu; r->edx=(r->edx&0xFFFF0000u)|0x0005u; break;
+    case 0x2C: r->ecx=(r->ecx&0xFFFF0000u)|0x1200u; r->edx&=0xFFFF0000u; break;
+    case 0x1A: break;                                             /* set DTA: ignore */
+    case 0x33: r->edx=(r->edx&0xFFFFFF00u); break;                /* ctrl-break: off */
+    case 0x67: break;                                             /* set handle count */
+    case 0x4E: r->eax=(r->eax&0xFFFF0000u)|18u; r->carry=1; break;/* findfirst: none (force open path) */
+    case 0x4F: r->eax=(r->eax&0xFFFF0000u)|18u; r->carry=1; break;/* findnext: none */
+    case 0x60: { /* truename: copy DS:SI -> ES:DI verbatim */
+        char dp[512]; dj_readpath(m, r->ds_base+(r->esi&0xFFFFu), dp, sizeof(dp));
+        u32 o=r->es_base+(r->edi&0xFFFFu); size_t n=strlen(dp);
+        for(size_t i=0;i<=n;i++) m->mem[(o+i)&(PC98_MEM_SIZE-1)]=(u8)dp[i]; break; }
+    case 0x47: { /* get cwd -> DS:SI, empty (root) */ m->mem[(r->ds_base+(r->esi&0xFFFFu))&(PC98_MEM_SIZE-1)]=0; break; }
+    case 0x44: { /* IOCTL get device info */
+        u16 h=(u16)r->ebx;
+        r->edx = (r->edx&0xFFFF0000u) | ((h<=2)?0x80D3u:0x0000u);
+        break; }
+    case 0x3C: case 0x3D: case 0x6C: { /* create / open / extended open */
+        char dp[512],hp[512];
+        int creating; const char *mode; u32 acc;
+        u32 pathlin;
+        if(ah==0x6C){ pathlin=r->ds_base+(r->esi&0xFFFFu); acc=r->ebx&7u; creating=(r->edx&2u)!=0 && !(r->edx&1u); }
+        else { pathlin=r->dsdx_lin; acc=(ah==0x3C)?1u:(r->eax&3u); creating=(ah==0x3C); }
+        dj_readpath(m, pathlin, dp, sizeof(dp));
+        dj_dospath(dp,hp,sizeof(hp));
+        mode = creating ? "wb" : (acc==0?"rb":(acc==1?"r+b":"r+b"));
+        FILE *fp=fopen(hp,mode);
+        if(!fp && !creating && acc!=0) fp=fopen(hp,"rb");
+        int h=fp?dj_new_handle(m):-1;
+        if(!fp || h<0){ if(fp)fclose(fp); r->eax=(r->eax&0xFFFF0000u)|2u; r->carry=1; }
+        else { m->djgpp_files[h]=fp; r->eax=(r->eax&0xFFFF0000u)|(u32)h; r->ecx=(r->ecx&0xFFFF0000u)|1u; }
+        if(getenv("PC98_TRACE_DJDOS")) fprintf(stderr,"DJ open '%s' (%s) -> %d\n",hp,mode,h);
+        break; }
+    case 0x3E: { u16 h=(u16)r->ebx; if(h<32&&m->djgpp_files[h]){ fclose(m->djgpp_files[h]); m->djgpp_files[h]=NULL; } break; }
+    case 0x3F: { /* read: BX handle, CX count, DS:DX buffer (transfer buffer) */
+        u16 h=(u16)r->ebx; u32 cnt=(u16)r->ecx; u32 got=0;
+        if(h==0){ r->eax&=0xFFFF0000u; break; } /* stdin: EOF */
+        if(h<32&&m->djgpp_files[h]){ static u8 tmp[65536]; if(cnt>sizeof(tmp))cnt=sizeof(tmp);
+            got=(u32)fread(tmp,1,cnt,m->djgpp_files[h]);
+            for(u32 i=0;i<got;i++) m->mem[(r->dsdx_lin+i)&(PC98_MEM_SIZE-1)]=tmp[i];
+            r->eax=(r->eax&0xFFFF0000u)|got;
+        } else { r->eax=(r->eax&0xFFFF0000u)|6u; r->carry=1; }
+        break; }
+    case 0x40: { /* write: BX handle, CX count, DS:DX buffer */
+        u16 h=(u16)r->ebx; u32 cnt=(u16)r->ecx;
+        if(h==1||h==2){ for(u32 i=0;i<cnt;i++) fputc(m->mem[(r->dsdx_lin+i)&(PC98_MEM_SIZE-1)], h==1?stdout:stderr); r->eax=(r->eax&0xFFFF0000u)|cnt; }
+        else if(h<32&&m->djgpp_files[h]){ static u8 tmp[65536]; if(cnt>sizeof(tmp))cnt=sizeof(tmp);
+            for(u32 i=0;i<cnt;i++) tmp[i]=m->mem[(r->dsdx_lin+i)&(PC98_MEM_SIZE-1)];
+            u32 wr=(u32)fwrite(tmp,1,cnt,m->djgpp_files[h]); r->eax=(r->eax&0xFFFF0000u)|wr; }
+        else { r->eax=(r->eax&0xFFFF0000u)|6u; r->carry=1; }
+        break; }
+    case 0x42: { /* lseek: BX handle, CX:DX offset, AL whence */
+        u16 h=(u16)r->ebx; s32 off=(s32)(((u32)(u16)r->ecx<<16)|(u16)r->edx); int wh=(u8)r->eax;
+        if(h<32&&m->djgpp_files[h]){ fseek(m->djgpp_files[h], off, wh==0?SEEK_SET:(wh==1?SEEK_CUR:SEEK_END));
+            long pos=ftell(m->djgpp_files[h]); r->eax=(r->eax&0xFFFF0000u)|((u32)pos&0xFFFFu); r->edx=(r->edx&0xFFFF0000u)|(((u32)pos>>16)&0xFFFFu); }
+        else { r->eax=(r->eax&0xFFFF0000u)|6u; r->carry=1; }
+        break; }
+    case 0x43: r->ecx=(r->ecx&0xFFFF0000u)|0x20u; break;           /* get/set attrib: normal */
+    case 0x4C: m->running=0; m->cpu.halted=true; break;            /* exit */
+    default:
+        if((r->eax&0xFF00u)==0x7100u){ r->eax=(r->eax&0xFFFF0000u)|0x7100u; r->carry=1; break; } /* no LFN */
+        if(getenv("PC98_TRACE_DJDOS")) fprintf(stderr,"DJ DOS AH=%02X unhandled\n",ah);
+        r->carry=0;
+        break;
+    }
+}
+
+/* Reflect a real-mode interrupt requested via DPMI simulate (INT 31h/AX=0300). */
+static void dj_reflect_int(PC98 *m, u8 vec, u32 rmcs_lin){
+    DJRegs r;
+    r.edx=djm_r32(m,rmcs_lin+0x14); r.ecx=djm_r32(m,rmcs_lin+0x18);
+    r.ebx=djm_r32(m,rmcs_lin+0x10); r.eax=djm_r32(m,rmcs_lin+0x1C);
+    r.esi=djm_r32(m,rmcs_lin+0x04); r.edi=djm_r32(m,rmcs_lin+0x00);
+    r.ds =djm_r16(m,rmcs_lin+0x24); r.es =djm_r16(m,rmcs_lin+0x22);
+    r.ds_base=(u32)r.ds<<4; r.es_base=(u32)r.es<<4;
+    r.dsdx_lin=r.ds_base + (r.edx&0xFFFFu);
+    if(vec==0x21){ dj_dos21(m,&r); }
+    else if(vec==0x18){ /* PC-98 keyboard BIOS */
+        u8 ah=(u8)(r.eax>>8);
+        if(ah==0x04){ u8 grp=(u8)r.eax; u8 bits = grp<10 ? m->key_groups[grp] : 0; r.eax=(r.eax&0xFFFF00FFu)|((u32)bits<<8); }
+    }
+    /* write registers + carry back into the RM-call structure */
+    djm_w32(m,rmcs_lin+0x1C,r.eax); djm_w32(m,rmcs_lin+0x10,r.ebx);
+    djm_w32(m,rmcs_lin+0x18,r.ecx); djm_w32(m,rmcs_lin+0x14,r.edx);
+    u16 fl=djm_r16(m,rmcs_lin+0x20); if(r.carry) fl|=1; else fl&=~1u; djm_w16(m,rmcs_lin+0x20,fl);
+}
+
+/* INT 31h DPMI host. */
+static void dj_dpmi(PC98 *m, CPUState *cpu){
+    u16 ax=(u16)cpu->regs.eax;
+    set_cf(cpu,0);
+    switch(ax){
+    case 0x0000: { /* allocate LDT descriptors */
+        u16 n=(u16)cpu->regs.ecx; u16 first=0;
+        for(u16 i=0;i<n;i++){ u16 s=dj_alloc_sel(m,0,0,0x0093u); if(i==0)first=s; }
+        set_ax(cpu, first ? first : dj_alloc_sel(m,0,0,0x0093u)); break; }
+    case 0x0001: break;                                            /* free descriptor */
+    case 0x0003: set_ax(cpu,8); break;                             /* selector increment */
+    case 0x0006: { u32 idx=(get_bx(cpu)>>3)&0x1FFFu; u32 b=cpu->desc[idx].base; cpu->regs.ecx=(cpu->regs.ecx&0xFFFF0000u)|((b>>16)&0xFFFFu); cpu->regs.edx=(cpu->regs.edx&0xFFFF0000u)|(b&0xFFFFu); break; }
+    case 0x0007: { u32 idx=(get_bx(cpu)>>3)&0x1FFFu; cpu->desc[idx].base=(((u32)get_cx(cpu))<<16)|get_dx(cpu); cpu->desc[idx].present=1; break; }
+    case 0x0008: { u32 idx=(get_bx(cpu)>>3)&0x1FFFu; cpu->desc[idx].limit=(((u32)get_cx(cpu))<<16)|get_dx(cpu); cpu->desc[idx].present=1; break; }
+    case 0x0009: { u32 idx=(get_bx(cpu)>>3)&0x1FFFu; cpu->desc[idx].ar=get_cx(cpu); cpu->desc[idx].present=1; break; }
+    case 0x000A: { u32 idx=(get_bx(cpu)>>3)&0x1FFFu; u16 s=dj_alloc_sel(m, cpu->desc[idx].base, cpu->desc[idx].limit, 0x0093u); set_ax(cpu,s); break; }
+    case 0x000B: { /* get descriptor -> ES:EDI (8 bytes) */
+        u32 idx=(get_bx(cpu)>>3)&0x1FFFu; u32 a=cpu->regs.edi; u32 base=cpu->desc[idx].base, lim=cpu->desc[idx].limit;
+        djm_w16(m,a+0,(u16)(lim&0xFFFF)); djm_w16(m,a+2,(u16)(base&0xFFFF));
+        m->mem[(a+4)&(PC98_MEM_SIZE-1)]=(u8)(base>>16); m->mem[(a+5)&(PC98_MEM_SIZE-1)]=(u8)(cpu->desc[idx].ar&0xFF);
+        m->mem[(a+6)&(PC98_MEM_SIZE-1)]=(u8)(((lim>>16)&0x0F)|0xC0); m->mem[(a+7)&(PC98_MEM_SIZE-1)]=(u8)(base>>24); break; }
+    case 0x000C: { /* set descriptor from ES:EDI */
+        u32 idx=(get_bx(cpu)>>3)&0x1FFFu; u32 a=cpu->regs.edi;
+        u32 lim=djm_r16(m,a+0); u32 base=djm_r16(m,a+2)|((u32)m->mem[(a+4)&(PC98_MEM_SIZE-1)]<<16)|((u32)m->mem[(a+7)&(PC98_MEM_SIZE-1)]<<24);
+        u8 gran=m->mem[(a+6)&(PC98_MEM_SIZE-1)]; lim |= ((u32)(gran&0x0F))<<16; if(gran&0x80) lim=(lim<<12)|0xFFF;
+        cpu->desc[idx].base=base; cpu->desc[idx].limit=lim; cpu->desc[idx].ar=m->mem[(a+5)&(PC98_MEM_SIZE-1)]; cpu->desc[idx].present=1; break; }
+    case 0x0100: { /* allocate DOS (conventional) memory: BX paragraphs */
+        u32 paras=get_bx(cpu); u32 bytes=paras*16u;
+        u32 lin=(m->dpmi_conv_next+15u)&~15u;
+        if(lin+bytes > DJ_CONV_TOP){ set_ax(cpu,8); cpu->regs.ebx=(cpu->regs.ebx&0xFFFF0000u)|((DJ_CONV_TOP-DJ_CONV_BASE)/16u); set_cf(cpu,1); break; }
+        m->dpmi_conv_next=lin+bytes;
+        u16 seg=(u16)(lin>>4); u16 sel=dj_alloc_sel(m,lin,bytes?bytes-1:0,0x0093u);
+        set_ax(cpu,seg); cpu->regs.edx=(cpu->regs.edx&0xFFFF0000u)|sel; break; }
+    case 0x0101: break;                                            /* free DOS memory */
+    case 0x0102: break;                                            /* resize DOS memory */
+    case 0x0200: case 0x0201: case 0x0204: case 0x0205: /* int vectors: benign */
+        if(ax==0x0200||ax==0x0204){ cpu->regs.ecx&=0xFFFF0000u; cpu->regs.edx&=0xFFFF0000u; } break;
+    case 0x0300: { /* simulate real-mode interrupt */
+        u8 vec=(u8)cpu->regs.ebx; u32 rmcs=cpu->regs.edi; dj_reflect_int(m,vec,rmcs); break; }
+    case 0x0400: { /* get DPMI version */
+        set_ax(cpu,0x005Au); cpu->regs.ebx=(cpu->regs.ebx&0xFFFF0000u)|0x0001u;
+        cpu->regs.ecx=(cpu->regs.ecx&0xFFFFFF00u)|0x03u;
+        cpu->regs.edx=(cpu->regs.edx&0xFFFF0000u)|0x7008u; break; }
+    case 0x0500: { /* get free memory info -> ES:EDI (48 bytes) */
+        u32 a=cpu->regs.edi; for(int i=0;i<12;i++) djm_w32(m,a+(u32)i*4,0xFFFFFFFFu);
+        djm_w32(m,a+0, DJ_HEAP_TOP-m->dpmi_lin_next);
+        djm_w32(m,a+0x14,(DJ_HEAP_TOP-m->dpmi_lin_next)>>12); break; }
+    case 0x0501: { /* allocate linear memory block: BX:CX bytes */
+        u32 sz=(((u32)get_bx(cpu))<<16)|get_cx(cpu);
+        u32 lin=(m->dpmi_lin_next+0xFFFu)&~0xFFFu;
+        if(lin+sz > DJ_HEAP_TOP){ set_ax(cpu,8); set_cf(cpu,1); break; }
+        m->dpmi_lin_next=lin+sz;
+        cpu->regs.ebx=(cpu->regs.ebx&0xFFFF0000u)|((lin>>16)&0xFFFFu); cpu->regs.ecx=(cpu->regs.ecx&0xFFFF0000u)|(lin&0xFFFFu);
+        cpu->regs.esi=(cpu->regs.esi&0xFFFF0000u)|((lin>>16)&0xFFFFu); cpu->regs.edi=(cpu->regs.edi&0xFFFF0000u)|(lin&0xFFFFu); break; }
+    case 0x0502: break;                                            /* free linear block */
+    case 0x0503: { /* resize linear block: keep base fixed, extend the arena */
+        u32 sz=(((u32)get_bx(cpu))<<16)|get_cx(cpu);
+        u32 base=(((u32)(u16)cpu->regs.esi)<<16)|(u16)cpu->regs.edi;
+        if(base+sz > m->dpmi_lin_next) m->dpmi_lin_next = (base+sz > DJ_HEAP_TOP)?DJ_HEAP_TOP:base+sz;
+        cpu->regs.ebx=(cpu->regs.ebx&0xFFFF0000u)|((base>>16)&0xFFFFu); cpu->regs.ecx=(cpu->regs.ecx&0xFFFF0000u)|(base&0xFFFFu);
+        cpu->regs.esi=(cpu->regs.esi&0xFFFF0000u)|((base>>16)&0xFFFFu); cpu->regs.edi=(cpu->regs.edi&0xFFFF0000u)|(base&0xFFFFu); break; }
+    case 0x0600: case 0x0601: case 0x0602: case 0x0603: break;     /* lock/unlock: no-op success */
+    case 0x0604: cpu->regs.ebx&=0xFFFF0000u; cpu->regs.ecx=(cpu->regs.ecx&0xFFFF0000u)|0x1000u; break; /* page size 4K */
+    case 0x0800: { /* map physical address: return the physical address as linear (identity) */
+        cpu->regs.ebx=cpu->regs.ebx; cpu->regs.ecx=cpu->regs.ecx; break; }
+    case 0x0801: break;                                            /* free physical mapping */
+    case 0x0900: case 0x0901: case 0x0902: set_ax(cpu,(u16)((cpu->regs.eflags&0x200u)?1:0)); break; /* virtual int state */
+    case 0x0E00: set_ax(cpu, (u16)cpu->regs.eax); break;           /* get coprocessor status */
+    case 0x0E01: break;
+    default:
+        if(getenv("PC98_TRACE_DJDOS")) fprintf(stderr,"DPMI AX=%04X unhandled\n",ax);
+        set_cf(cpu,1); set_ax(cpu,0x8001u); break;
+    }
+}
+
+BOOL djgpp_pm_interrupt(PC98 *m, CPUState *cpu, u8 vector){
+    if(getenv("PC98_TRACE_INTS")) fprintf(stderr,"PMINT %02X eax=%08X ebx=%08X ecx=%08X edx=%08X eip=%08X\n",vector,cpu->regs.eax,cpu->regs.ebx,cpu->regs.ecx,cpu->regs.edx,cpu->regs.eip);
+    switch(vector){
+    case 0x31: dj_dpmi(m,cpu); return TRUE;
+    case 0x21: { DJRegs r; r.eax=cpu->regs.eax; r.ebx=cpu->regs.ebx; r.ecx=cpu->regs.ecx; r.edx=cpu->regs.edx;
+        r.esi=cpu->regs.esi; r.edi=cpu->regs.edi; r.ds=cpu->regs.ds; r.es=cpu->regs.es;
+        r.ds_base=m->cpu.desc[(cpu->regs.ds>>3)&0x1FFFu].base; r.es_base=m->cpu.desc[(cpu->regs.es>>3)&0x1FFFu].base;
+        r.dsdx_lin=r.ds_base+cpu->regs.edx;
+        dj_dos21(m,&r); cpu->regs.eax=r.eax; cpu->regs.ebx=r.ebx; cpu->regs.ecx=r.ecx; cpu->regs.edx=r.edx; set_cf(cpu,r.carry); return TRUE; }
+    case 0x2F: set_ax(cpu,0); return TRUE;                         /* multiplex: benign */
+    default:
+        if(getenv("PC98_TRACE_DJDOS")) fprintf(stderr,"PM INT %02X ignored\n",vector);
+        return TRUE;
+    }
+}
+
 BOOL pc98_interrupt(CPUState *cpu, u8 vector){
     PC98 *m=g_machine; if(!m) return FALSE;
+    if(m->djgpp_mode) return djgpp_pm_interrupt(m, cpu, vector);
     if(getenv("PC98_TRACE_INTS")) fprintf(stderr,"INT %02X AX=%04X BX=%04X CX=%04X DX=%04X DS=%04X ES=%04X CS:IP=%04X:%04X\n", vector, (unsigned)(cpu->regs.eax&0xffff), (unsigned)(cpu->regs.ebx&0xffff), (unsigned)(cpu->regs.ecx&0xffff), (unsigned)(cpu->regs.edx&0xffff), cpu->regs.ds, cpu->regs.es, cpu->regs.cs, (unsigned)(cpu->regs.eip&0xffff));
     switch(vector){
     case 0x20: return pc98_terminate_program(m,cpu,0);
@@ -1574,8 +1939,57 @@ static void pc98_pic_command(PC98 *m, unsigned which, u8 v){
     }
 }
 
+/* ---- PC-9821 PEGC 256-colour port handling (DJGPP flat-mode path) ---- */
+static int pegc_port_write(PC98 *m, u16 port, u8 v){
+    switch(port){
+    case 0x6A:
+        if((v & 0xF8u) == 0){
+            unsigned bit=(v>>1)&3u, val=v&1u;
+            if(((m->pegc_mode2>>bit)^val)&1u) m->pegc_mode2 ^= (u8)(1u<<bit);
+            if(bit==0){ if(val) m->pegc_analog|=0x01u; else m->pegc_analog&=(u8)~0x01u; }
+        } else {
+            switch(v){
+            case 0x21: if(m->pegc_mode2 & 0x08u) m->pegc_analog|=0x02u; break; /* 256 on */
+            case 0x20: if(m->pegc_mode2 & 0x08u) m->pegc_analog&=(u8)~0x02u; break; /* 256 off */
+            case 0x69: m->pegc_analog|=0x04u; break; /* 256 extended */
+            case 0x68: m->pegc_analog&=(u8)~0x04u; break;
+            default: break;
+            }
+        }
+        return 1;
+    case 0xA8: m->pegc_palnum=v; return 1;                                  /* DAC index */
+    case 0xAA: m->pegc_pal[m->pegc_palnum&255][1]=v; return 1;              /* green */
+    case 0xAC: m->pegc_pal[m->pegc_palnum&255][0]=v; return 1;              /* red */
+    case 0xAE: m->pegc_pal[m->pegc_palnum&255][2]=v; return 1;              /* blue */
+    case 0x9A8: m->pegc_31khz = v&1u; return 1;                            /* 24/31 kHz */
+    case 0x9A0: m->pegc_9a0_index = v; return 1;
+    }
+    return 0;
+}
+static int pegc_port_read(PC98 *m, u16 port, u32 *out){
+    switch(port){
+    case 0x043B: *out = 0x00; return 1;   /* memory-hole check: hole present -> LFB at 0xF00000 */
+    case 0xA8: *out = m->pegc_palnum & 0xFFu; return 1;
+    case 0xAA: *out = m->pegc_pal[m->pegc_palnum&255][1]; return 1;
+    case 0xAC: *out = m->pegc_pal[m->pegc_palnum&255][0]; return 1;
+    case 0xAE: *out = m->pegc_pal[m->pegc_palnum&255][2]; return 1;
+    case 0x9A0:
+        switch(m->pegc_9a0_index){
+        case 0x00: *out=0xFF; return 1;
+        case 0x04: *out=(m->pegc_mode2&1u); return 1;
+        case 0x0A: *out=(m->pegc_analog&0x02u)?1:0; return 1;
+        case 0x0B: *out=1; return 1;
+        case 0x0D: *out=(m->pegc_analog&0x04u)?1:0; return 1;
+        default: *out=0; return 1;
+        }
+    case 0x9A8: *out = m->pegc_31khz; return 1;
+    }
+    return 0;
+}
+
 u32 pc98_port_read(u16 port, u32 size){
     PC98 *m=g_machine; if(!m) return 0xff;
+    if(m->djgpp_mode){ u32 v; if(pegc_port_read(m, port, &v)) return v; }
     if(port >= 0x4A0 && port <= 0x4AF){
         u16 v = m->egc_raw[(port >> 1u) & 7u];
         if(size == 1) return (port & 1) ? (v >> 8) : (v & 0xff);
@@ -1648,6 +2062,7 @@ static void pc98_latch_gdc_display_now(PC98 *m){
 void pc98_port_write(u16 port, u32 value, u32 size){
     PC98 *m=g_machine; (void)size; if(!m) return; u8 v=(u8)value;
     if(getenv("PC98_TRACE_PORTS")) fprintf(stderr,"OUT %04X %02X cs:ip=%04X:%04X\n", port, v, m->cpu.regs.cs, (unsigned)(m->cpu.regs.eip&0xffff));
+    if(m->djgpp_mode && pegc_port_write(m, port, v)) return;
     if(port >= 0x4A0 && port <= 0x4AF){
         if(size == 1) pc98_egc_write_reg_byte(m, port, v);
         else pc98_egc_write_reg(m, (u16)(port & 0xFFFEu), (u16)value);
@@ -1850,6 +2265,15 @@ static u64 pc98_vsync_start_cycle(const PC98 *m){
 void pc98_run_frame(PC98 *m, unsigned insn_budget){
     m->gdc_frame_start_cycle = m->cpu.cycle_count;
     m->gdc_frame_cycles = insn_budget ? insn_budget : 20000u;
+    if(m->djgpp_mode){
+        /* Flat protected-mode program: no PC-98 CRTV IRQ or planar scanout.
+           The port-A0h VSYNC bit is driven from the raster timing above so the
+           renderer's vertical-retrace busy-wait completes each frame. */
+        u32 budget = insn_budget ? insn_budget : 20000u;
+        u64 end = m->cpu.cycle_count + budget;
+        pc98_run_cpu_until(m, end, budget * 64u);
+        return;
+    }
     pc98_latch_gdc_display_now(m);
     pc98_scanout_begin_frame(m);
     if(m->hle_title_active){

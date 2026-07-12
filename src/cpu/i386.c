@@ -4,6 +4,7 @@
  */
 
 #include "i386.h"
+#include "cpu/fpu.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -746,6 +747,14 @@ void i386_init(CPUState* cpu, u8* memory, u32 memory_size) {
     cpu->halted = false;
     cpu->interrupt_pending = false;
     cpu->cycle_count = 0;
+    fpu_reset(cpu);
+}
+
+/* Protected-mode segment base lookup.  Identity-flat by default (base 0); the
+   DPMI host installs non-zero bases for the aliases it hands to DJGPP code. */
+static inline u32 seg_base_for(CPUState* cpu, u16 sel) {
+    if (cpu->real_mode) return (u32)sel << 4;
+    return cpu->desc[(sel >> 3) & 0x1FFFu].base;
 }
 
 void i386_reset(CPUState* cpu) {
@@ -868,9 +877,9 @@ static void execute_instruction(CPUState* cpu) {
     u8 repeat_prefix = 0;
     BOOL operand_size_16 = cpu->real_mode ? TRUE : FALSE;
     BOOL address_size_16 = cpu->real_mode ? TRUE : FALSE;
-    u32 seg_base = cpu->real_mode ? (((u32)cpu->regs.ds) << 4) : 0;
+    u32 seg_base = seg_base_for(cpu, cpu->regs.ds);
     BOOL seg_override = FALSE;
-    
+
     /* Handle common prefixes */
     for (;;) {
         opcode = read8(cpu, cpu->regs.eip++);
@@ -887,24 +896,26 @@ static void execute_instruction(CPUState* cpu) {
         } else if (opcode == 0x67) {
             address_size_16 = !address_size_16;
         } else if (opcode == 0x26) {
-            seg_base = ((u32)cpu->regs.es) << 4; seg_override = TRUE;
+            seg_base = seg_base_for(cpu, cpu->regs.es); seg_override = TRUE;
         } else if (opcode == 0x2E) {
-            seg_base = ((u32)cpu->regs.cs) << 4; seg_override = TRUE;
+            seg_base = seg_base_for(cpu, cpu->regs.cs); seg_override = TRUE;
         } else if (opcode == 0x36) {
-            seg_base = ((u32)cpu->regs.ss) << 4; seg_override = TRUE;
+            seg_base = seg_base_for(cpu, cpu->regs.ss); seg_override = TRUE;
         } else if (opcode == 0x3E) {
-            seg_base = ((u32)cpu->regs.ds) << 4; seg_override = TRUE;
+            seg_base = seg_base_for(cpu, cpu->regs.ds); seg_override = TRUE;
         } else if (opcode == 0x64) {
-            seg_base = ((u32)cpu->regs.fs) << 4; seg_override = TRUE;
+            seg_base = seg_base_for(cpu, cpu->regs.fs); seg_override = TRUE;
         } else if (opcode == 0x65) {
-            seg_base = ((u32)cpu->regs.gs) << 4; seg_override = TRUE;
+            seg_base = seg_base_for(cpu, cpu->regs.gs); seg_override = TRUE;
         }
     }
 
     g_current_seg_base = seg_base;
     g_current_addr_size_16 = address_size_16;
     g_current_seg_override = seg_override;
-    g_current_ss_base = ((u32)cpu->regs.ss) << 4;
+    g_current_ss_base = seg_base_for(cpu, cpu->regs.ss);
+    /* ES base for string-instruction destinations (real: es<<4; PM: descriptor). */
+    u32 es_base = seg_base_for(cpu, cpu->regs.es);
     u32 dbg_eip0 = cpu->regs.eip - 1;
     u8 dbg_opcode = opcode;
     u32 cycle_ecx_before = cpu->regs.ecx;
@@ -1103,14 +1114,14 @@ static void execute_instruction(CPUState* cpu) {
     u32 instr_cycles = 0;
 
     switch (opcode) {
-        /* x87 FPU escapes.  Some old compiler-emitted guest DLL code uses FPU opcodes
-           during initialization; the current emulator does not model x87 state, but
-           decoding the ModR/M byte and effective-address displacement keeps EIP in
-           sync so the integer/control-flow code can continue. */
+        /* x87 FPU escapes (0xD8-0xDF).  decode_modrm32 advances EIP over the
+           ModR/M + displacement and yields the effective address; fpu_op then
+           executes the instruction against the long-double register stack. */
         case 0xD8: case 0xD9: case 0xDA: case 0xDB:
         case 0xDC: case 0xDD: case 0xDE: case 0xDF: {
             u8 modrm = read8(cpu, cpu->regs.eip++);
-            (void)decode_modrm32(cpu, modrm);
+            ModRMResult mm = decode_modrm32(cpu, modrm);
+            fpu_op(cpu, opcode, modrm, mm.addr, mm.is_reg ? 0 : 1);
             break;
         }
 
@@ -1301,7 +1312,7 @@ static void execute_instruction(CPUState* cpu) {
             u32 count = STR_HAS_REP() ? STR_GET_COUNT() : 1u;
             while (count != 0u) {
                 u32 src = seg_base + STR_GET_INDEX(cpu->regs.esi);
-                u32 dst = (((u32)cpu->regs.es) << 4) + STR_GET_INDEX(cpu->regs.edi);
+                u32 dst = es_base + STR_GET_INDEX(cpu->regs.edi);
                 write8(cpu, dst, read8(cpu, src));
                 STR_ADVANCE(cpu->regs.esi, 1u);
                 STR_ADVANCE(cpu->regs.edi, 1u);
@@ -1315,7 +1326,7 @@ static void execute_instruction(CPUState* cpu) {
             u32 count = STR_HAS_REP() ? STR_GET_COUNT() : 1u;
             while (count != 0u) {
                 u32 src = seg_base + STR_GET_INDEX(cpu->regs.esi);
-                u32 dst = (((u32)cpu->regs.es) << 4) + STR_GET_INDEX(cpu->regs.edi);
+                u32 dst = es_base + STR_GET_INDEX(cpu->regs.edi);
                 if (operand_size_16) write16(cpu, dst, read16(cpu, src));
                 else write32(cpu, dst, read32(cpu, src));
                 STR_ADVANCE(cpu->regs.esi, width);
@@ -1353,7 +1364,7 @@ static void execute_instruction(CPUState* cpu) {
             u32 count = STR_HAS_REP() ? STR_GET_COUNT() : 1u;
             while (count != 0u) {
                 u8 left = read8(cpu, seg_base + STR_GET_INDEX(cpu->regs.esi));
-                u8 right = read8(cpu, (((u32)cpu->regs.es) << 4) + STR_GET_INDEX(cpu->regs.edi));
+                u8 right = read8(cpu, es_base + STR_GET_INDEX(cpu->regs.edi));
                 u8 res = (u8)(left - right);
                 SET_CF(cpu, left < right);
                 SET_ZF(cpu, res == 0);
@@ -1376,7 +1387,7 @@ static void execute_instruction(CPUState* cpu) {
             u32 count = STR_HAS_REP() ? STR_GET_COUNT() : 1u;
             while (count != 0u) {
                 u32 src = seg_base + STR_GET_INDEX(cpu->regs.esi);
-                u32 dst = (((u32)cpu->regs.es) << 4) + STR_GET_INDEX(cpu->regs.edi);
+                u32 dst = es_base + STR_GET_INDEX(cpu->regs.edi);
                 if (operand_size_16) {
                     u16 left = read16(cpu, src), right = read16(cpu, dst);
                     u16 res = (u16)(left - right);
@@ -1408,7 +1419,7 @@ static void execute_instruction(CPUState* cpu) {
         case 0xAA: { /* STOSB */
             u32 count = STR_HAS_REP() ? STR_GET_COUNT() : 1u;
             while (count != 0u) {
-                u32 dst = (((u32)cpu->regs.es) << 4) + STR_GET_INDEX(cpu->regs.edi);
+                u32 dst = es_base + STR_GET_INDEX(cpu->regs.edi);
                 write8(cpu, dst, (u8)cpu->regs.eax);
                 STR_ADVANCE(cpu->regs.edi, 1u);
                 count--;
@@ -1420,7 +1431,7 @@ static void execute_instruction(CPUState* cpu) {
             u32 width = operand_size_16 ? 2u : 4u;
             u32 count = STR_HAS_REP() ? STR_GET_COUNT() : 1u;
             while (count != 0u) {
-                u32 dst = (((u32)cpu->regs.es) << 4) + STR_GET_INDEX(cpu->regs.edi);
+                u32 dst = es_base + STR_GET_INDEX(cpu->regs.edi);
                 if (operand_size_16) write16(cpu, dst, get_reg16(cpu, 0));
                 else write32(cpu, dst, cpu->regs.eax);
                 STR_ADVANCE(cpu->regs.edi, width);
@@ -1433,7 +1444,7 @@ static void execute_instruction(CPUState* cpu) {
             u32 count = STR_HAS_REP() ? STR_GET_COUNT() : 1u;
             while (count != 0u) {
                 u8 left = (u8)cpu->regs.eax;
-                u8 right = read8(cpu, (((u32)cpu->regs.es) << 4) + STR_GET_INDEX(cpu->regs.edi));
+                u8 right = read8(cpu, es_base + STR_GET_INDEX(cpu->regs.edi));
                 u8 res = (u8)(left - right);
                 SET_CF(cpu, left < right);
                 SET_ZF(cpu, res == 0);
@@ -1454,7 +1465,7 @@ static void execute_instruction(CPUState* cpu) {
             u32 width = operand_size_16 ? 2u : 4u;
             u32 count = STR_HAS_REP() ? STR_GET_COUNT() : 1u;
             while (count != 0u) {
-                u32 dst = (((u32)cpu->regs.es) << 4) + STR_GET_INDEX(cpu->regs.edi);
+                u32 dst = es_base + STR_GET_INDEX(cpu->regs.edi);
                 if (operand_size_16) {
                     u16 left = get_reg16(cpu, 0), right = read16(cpu, dst);
                     u16 res = (u16)(left - right);
@@ -3848,6 +3859,61 @@ static void execute_instruction(CPUState* cpu) {
         case 0x0F: {
             u8 opcode2 = read8(cpu, cpu->regs.eip++);
             switch (opcode2) {
+                /* SHLD / SHRD (double-precision shift) */
+                case 0xA4: case 0xA5: case 0xAC: case 0xAD: {
+                    u8 modrm = read8(cpu, cpu->regs.eip++);
+                    ModRMResult m = decode_modrm32(cpu, modrm);
+                    u8 rnum = (modrm >> 3) & 7;
+                    int is_left = (opcode2 == 0xA4 || opcode2 == 0xA5);
+                    u8 cnt = (opcode2 == 0xA4 || opcode2 == 0xAC) ? read8(cpu, cpu->regs.eip++) : (u8)cpu->regs.ecx;
+                    if (operand_size_16) {
+                        cnt &= 31;
+                        u16 dst = read_rm16(cpu, &m), src = get_reg16(cpu, rnum);
+                        if (cnt == 0) break;
+                        u16 res; u8 cf;
+                        if (cnt > 16) { u32 d = ((u32)dst) | ((u32)src << 16); if (is_left) d = (d << cnt) | (dst >> (32 - cnt)); res = (u16)d; cf = 0; }
+                        else if (is_left) { res = (u16)((dst << cnt) | (src >> (16 - cnt))); cf = (dst >> (16 - cnt)) & 1; }
+                        else { res = (u16)((dst >> cnt) | (src << (16 - cnt))); cf = (dst >> (cnt - 1)) & 1; }
+                        write_rm16(cpu, &m, res);
+                        set_logic16_flags(cpu, res); SET_CF(cpu, cf);
+                    } else {
+                        cnt &= 31;
+                        u32 dst = m.is_reg ? *m.reg : read32(cpu, m.addr);
+                        u32 src = *get_reg32(cpu, rnum);
+                        if (cnt == 0) break;
+                        u32 res; u8 cf;
+                        if (is_left) { res = (dst << cnt) | (src >> (32 - cnt)); cf = (dst >> (32 - cnt)) & 1; }
+                        else { res = (dst >> cnt) | (src << (32 - cnt)); cf = (dst >> (cnt - 1)) & 1; }
+                        if (m.is_reg) *m.reg = res; else write32(cpu, m.addr, res);
+                        set_logic32_flags(cpu, res); SET_CF(cpu, cf);
+                    }
+                    break;
+                }
+                /* PUSH/POP FS and GS */
+                case 0xA0: if(operand_size_16) push16(cpu, cpu->regs.fs); else push32(cpu, cpu->regs.fs); break;
+                case 0xA1: if(operand_size_16) cpu->regs.fs = pop16(cpu); else cpu->regs.fs = (u16)pop32(cpu); break;
+                case 0xA8: if(operand_size_16) push16(cpu, cpu->regs.gs); else push32(cpu, cpu->regs.gs); break;
+                case 0xA9: if(operand_size_16) cpu->regs.gs = pop16(cpu); else cpu->regs.gs = (u16)pop32(cpu); break;
+                /* LAR / LSL - load access rights / segment limit from the
+                   descriptor cache.  DJGPP crt0 uses LSL to confirm its flat
+                   4GB alias.  ZF set on a present descriptor, cleared otherwise. */
+                case 0x02: case 0x03: {
+                    u8 modrm = read8(cpu, cpu->regs.eip++);
+                    ModRMResult m = decode_modrm32(cpu, modrm);
+                    u16 sel = m.is_reg ? (u16)(*m.reg & 0xFFFFu) : read16(cpu, m.addr);
+                    u32 idx = (sel >> 3) & 0x1FFFu;
+                    u32* dst = get_reg32(cpu, (modrm >> 3) & 7);
+                    if ((sel & 0xFFFCu) != 0 && cpu->desc[idx].present) {
+                        u32 val = (opcode2 == 0x03) ? cpu->desc[idx].limit
+                                                    : ((u32)cpu->desc[idx].ar & 0xFF00u);
+                        if (operand_size_16) *dst = (*dst & 0xFFFF0000u) | (val & 0xFFFFu);
+                        else *dst = val;
+                        cpu->regs.eflags |= EFLAGS_ZF;
+                    } else {
+                        cpu->regs.eflags &= ~EFLAGS_ZF;
+                    }
+                    break;
+                }
                 /* Conditional jumps (long) */
                 case 0x84: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_ZF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; }  /* JZ */
                 case 0x85: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (!GET_ZF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JNZ */

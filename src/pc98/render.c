@@ -386,7 +386,32 @@ static void render_text(PC98*m){
     if(!m->show_graphics && m->cursor_visible && m->cursor_y >= 0 && m->cursor_y < rows)
         rect(m,m->cursor_x*8*m->scale,(m->cursor_y*16+14)*m->scale,8*m->scale,2*m->scale,cur);
 }
+/* PC-9821 PEGC 256-colour packed-pixel path is active once the DJGPP client
+   has switched to 256-colour analog mode and enabled the linear framebuffer. */
+int pc98_pegc_active(PC98*m){
+    return m->djgpp_mode && (m->pegc_analog & 0x02u) != 0;
+}
+
+void pc98_render_pegc(PC98*m){
+    SDL_LockSurface(m->screen);
+    memset(m->screen->pixels,0,m->screen->h*m->screen->pitch);
+    const u8 *fb = m->mem + PEGC_LFB_PHYS;   /* linear 8bpp framebuffer */
+    int h = m->pegc_31khz ? 480 : 400;
+    if(h > PC98_GFX_H) h = PC98_GFX_H;
+    for(int y=0;y<h;y++){
+        for(int x=0;x<PC98_GFX_W;x++){
+            u8 idx = fb[(u32)y*PC98_GFX_W + (u32)x];
+            u32 c = SDL_MapRGB(m->screen->format,
+                               m->pegc_pal[idx][0], m->pegc_pal[idx][1], m->pegc_pal[idx][2]);
+            if(m->scale==1) putpx(m,x,y,c); else rect(m,x*m->scale,y*m->scale,m->scale,m->scale,c);
+        }
+    }
+    SDL_UnlockSurface(m->screen);
+    SDL_Flip(m->screen);
+}
+
 void pc98_render(PC98*m){
+    if(pc98_pegc_active(m)){ pc98_render_pegc(m); return; }
     SDL_LockSurface(m->screen);
     memset(m->screen->pixels,0,m->screen->h*m->screen->pitch);
     if(m->show_graphics){

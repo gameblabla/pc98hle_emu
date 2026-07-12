@@ -5,7 +5,14 @@
 #include <SDL/SDL.h>
 #include "pc98/hdi.h"
 
-#define PC98_MEM_SIZE (1024u * 1024u)
+/* 32 MiB flat address space.  The original PC-98 real-mode games only touch
+   the low 1 MiB, but DJGPP/go32 protected-mode programs (e.g. the PC-9821
+   Quake port qslow.exe) run flat and reach the PEGC linear framebuffer at
+   physical 0x00F00000.  Must stay a power of two for the CPU address mask. */
+#define PC98_MEM_SIZE (32u * 1024u * 1024u)
+/* PC-9821 PEGC 256-colour packed-pixel linear framebuffer. */
+#define PEGC_LFB_PHYS   0x00F00000u
+#define PEGC_LFB_SIZE   0x00080000u
 #define PC98_TEXT_COLS 80
 #define PC98_TEXT_ROWS 25
 #define PC98_GFX_W 640
@@ -166,6 +173,23 @@ typedef struct {
     u8 scanout_valid;
     u8 scanout_active;
     u16 int_vec_seg[256];
+
+    /* ---- PC-9821 PEGC 256-colour packed-pixel graphics ---- */
+    u8 pegc_mode2;        /* GDC mode2 latch (port 6Ah command state) */
+    u8 pegc_analog;       /* bit0=16col, bit1=256col, bit2=256col-extended */
+    u8 pegc_pixelmode;    /* MMIO E0100h bit0: 0=packed, 1=plane */
+    u8 pegc_fb_enable;    /* MMIO E0102h bit0: linear framebuffer enabled */
+    u8 pegc_9a0_index;    /* latched status index for port 9A0h */
+    u8 pegc_31khz;        /* port 9A8h: 0=24kHz(640x400), 1=31kHz(640x480) */
+    u16 pegc_palnum;      /* 256-colour DAC write index (0..255) */
+    u8 pegc_pal[256][3];  /* 256-colour palette, RGB888 */
+
+    /* ---- DJGPP/go32 protected-mode HLE (qslow.exe / Quake PC-9821) ---- */
+    int djgpp_mode;               /* running a flat 32-bit DJGPP program */
+    void *djgpp_files[32];        /* host FILE* per DJGPP DOS handle */
+    u32 dpmi_conv_next;           /* bump allocator for DPMI conventional mem (linear) */
+    u32 dpmi_lin_next;            /* bump allocator for DPMI 0501 linear blocks */
+    u32 djgpp_brk;                /* current program break (sbrk) */
 } PC98;
 
 int pc98_init(PC98 *m, int scale);
@@ -173,6 +197,10 @@ void pc98_destroy(PC98 *m);
 int pc98_mount_hdi(PC98 *m, const char *path);
 int pc98_boot_hdi(PC98 *m);
 int pc98_load_program(PC98 *m, const char *path);
+int pc98_load_djgpp(PC98 *m, const char *path);
+BOOL djgpp_pm_interrupt(PC98 *m, CPUState *cpu, u8 vector);
+int pc98_pegc_active(PC98 *m);
+void pc98_render_pegc(PC98 *m);
 int pc98_load_program_bytes(PC98 *m, const char *name, const u8 *buf, u32 len);
 int pc98_load_com(PC98 *m, const char *path);
 int pc98_load_mz_exe(PC98 *m, const char *path);

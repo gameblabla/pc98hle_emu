@@ -54,6 +54,25 @@ typedef struct {
 #define EFLAGS_VIP 0x100000 /* Virtual Interrupt Pending */
 #define EFLAGS_ID  0x200000 /* ID Flag */
 
+/* Protected-mode segment descriptor cache entry (HLE subset: base/limit/rights).
+   Populated by the DPMI host; consulted by segment loads and LSL/LAR. */
+typedef struct {
+    u32 base;
+    u32 limit;   /* byte-granular limit as reported to LSL */
+    u16 ar;      /* access-rights word (for LAR) */
+    u8  present;
+} SegDescriptor;
+
+/* x87 FPU state, backed by host long double (80-bit on x86-64) so that
+   64-bit integer FILD/FISTP round-trips (used by Quake's fast blit) stay
+   exact and single/double math matches real hardware closely. */
+typedef struct {
+    long double st[8];   /* physical registers; ST(i) = st[(top+i)&7] */
+    u16 cw;              /* control word */
+    u16 sw;              /* status word (TOP in bits 11-13, C0-C3 flags) */
+    u16 tw;              /* tag word (2 bits/reg; 3 = empty) */
+} X87State;
+
 /* CPU state structure */
 typedef struct CPUState {
     CPURegisters regs;
@@ -88,6 +107,14 @@ typedef struct CPUState {
 
     /* Real-mode/HLE interrupt callback. Return TRUE when handled. */
     BOOL (*interrupt_handler)(struct CPUState* cpu, u8 vector);
+
+    /* Protected-mode descriptor cache, indexed by selector>>3 (13 bits).
+       Base defaults to 0 (identity-flat model); the DPMI host sets non-zero
+       bases/limits for aliases it hands out. */
+    SegDescriptor desc[8192];
+
+    /* x87 FPU */
+    X87State x87;
 } CPUState;
 
 /* CPU functions */
