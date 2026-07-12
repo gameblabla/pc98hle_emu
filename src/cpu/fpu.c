@@ -9,6 +9,9 @@
 #include "fpu.h"
 #include <string.h>
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+static int fpu_dbg(void){ static int v=-1; if(v<0) v=getenv("PC98_FPU_DEBUG")?1:0; return v; }
 
 /* Status-word condition-code bits. */
 #define SW_C0 0x0100
@@ -101,17 +104,31 @@ static void fpu_compare(CPUState* cpu, long double a, long double b) {
     }
 }
 
-/* Core arithmetic. op: 0=ADD 1=MUL 4=SUB 5=SUBR 6=DIV 7=DIVR. */
-static long double fpu_arith(int op, long double a, long double b) {
-    switch (op) {
-        case 0: return a + b;
-        case 1: return a * b;
-        case 4: return a - b;
-        case 5: return b - a;
-        case 6: return a / b;
-        case 7: return b / a;
+/* Round a result to the control word's precision-control field, exactly as
+   real x87 hardware does after each arithmetic op.  David Gay's dtoa (used by
+   DJGPP printf %f) sets 53-bit precision and its convergence test only
+   terminates if intermediate results really are rounded to double. */
+static long double fpu_prec(CPUState* cpu, long double v) {
+    switch ((cpu->x87.cw >> 8) & 3u) {
+        case 0: return (float)v;    /* 24-bit single */
+        case 2: return (double)v;   /* 53-bit double */
+        default: return v;          /* 64-bit extended */
     }
-    return a;
+}
+
+/* Core arithmetic. op: 0=ADD 1=MUL 4=SUB 5=SUBR 6=DIV 7=DIVR. */
+static long double fpu_arith(CPUState* cpu, int op, long double a, long double b) {
+    long double r;
+    switch (op) {
+        case 0: r = a + b; break;
+        case 1: r = a * b; break;
+        case 4: r = a - b; break;
+        case 5: r = b - a; break;
+        case 6: r = a / b; break;
+        case 7: r = b / a; break;
+        default: return a;
+    }
+    return fpu_prec(cpu, r);
 }
 
 void fpu_op(CPUState* cpu, u8 op, u8 modrm, u32 addr, int is_mem) {
@@ -124,7 +141,7 @@ void fpu_op(CPUState* cpu, u8 op, u8 modrm, u32 addr, int is_mem) {
             long double b = is_mem ? ld_f32(cpu, addr) : ST(cpu, rm);
             if (reg == 2) { fpu_compare(cpu, ST(cpu, 0), b); }
             else if (reg == 3) { fpu_compare(cpu, ST(cpu, 0), b); fpu_pop(cpu); }
-            else fpu_setst(cpu, 0, fpu_arith((int)reg, ST(cpu, 0), b));
+            else fpu_setst(cpu, 0, fpu_arith(cpu, (int)reg, ST(cpu, 0), b));
         }
         break;
 
@@ -178,7 +195,7 @@ void fpu_op(CPUState* cpu, u8 op, u8 modrm, u32 addr, int is_mem) {
                 case 0xF6: SET_TOP(cpu, (FTOP(cpu) - 1u) & 7u); break; /* FDECSTP */
                 case 0xF7: SET_TOP(cpu, (FTOP(cpu) + 1u) & 7u); break; /* FINCSTP */
                 case 0xF9: { long double y = ST(cpu, 1); fpu_setst(cpu, 1, y * log2l(ST(cpu, 0) + 1.0L)); fpu_pop(cpu); break; } /* FYL2XP1 */
-                case 0xFA: fpu_setst(cpu, 0, sqrtl(ST(cpu, 0))); break; /* FSQRT */
+                case 0xFA: fpu_setst(cpu, 0, fpu_prec(cpu, sqrtl(ST(cpu, 0)))); break; /* FSQRT */
                 case 0xFB: { long double s = sinl(ST(cpu, 0)), c = cosl(ST(cpu, 0)); fpu_setst(cpu, 0, s); fpu_push(cpu, c); break; } /* FSINCOS */
                 case 0xFC: fpu_setst(cpu, 0, fpu_round_int(cpu, ST(cpu, 0))); break; /* FRNDINT */
                 case 0xFD: { long double r = ST(cpu, 0) * powl(2.0L, truncl(ST(cpu, 1))); fpu_setst(cpu, 0, r); break; } /* FSCALE */
@@ -194,7 +211,7 @@ void fpu_op(CPUState* cpu, u8 op, u8 modrm, u32 addr, int is_mem) {
             long double b = (long double)(s32)i386_read32(cpu, addr); /* m32int */
             if (reg == 2) { fpu_compare(cpu, ST(cpu, 0), b); }
             else if (reg == 3) { fpu_compare(cpu, ST(cpu, 0), b); fpu_pop(cpu); }
-            else fpu_setst(cpu, 0, fpu_arith((int)reg, ST(cpu, 0), b));
+            else fpu_setst(cpu, 0, fpu_arith(cpu, (int)reg, ST(cpu, 0), b));
         } else if (modrm == 0xE9) { /* FUCOMPP */
             fpu_compare(cpu, ST(cpu, 0), ST(cpu, 1)); fpu_pop(cpu); fpu_pop(cpu);
         } /* FCMOVcc: ignored */
@@ -225,12 +242,12 @@ void fpu_op(CPUState* cpu, u8 op, u8 modrm, u32 addr, int is_mem) {
             long double b = ld_f64(cpu, addr);
             if (reg == 2) { fpu_compare(cpu, ST(cpu, 0), b); }
             else if (reg == 3) { fpu_compare(cpu, ST(cpu, 0), b); fpu_pop(cpu); }
-            else fpu_setst(cpu, 0, fpu_arith((int)reg, ST(cpu, 0), b));
+            else fpu_setst(cpu, 0, fpu_arith(cpu, (int)reg, ST(cpu, 0), b));
         } else {
             int o = (int)reg;
             long double a = ST(cpu, rm), b = ST(cpu, 0);
             if (o == 2 || o == 3) { fpu_compare(cpu, ST(cpu, 0), ST(cpu, rm)); if (o == 3) fpu_pop(cpu); }
-            else fpu_setst(cpu, (int)rm, fpu_arith(o, a, b));
+            else fpu_setst(cpu, (int)rm, fpu_arith(cpu, o, a, b));
         }
         break;
 
@@ -258,13 +275,13 @@ void fpu_op(CPUState* cpu, u8 op, u8 modrm, u32 addr, int is_mem) {
             long double b = (long double)(s16)i386_read16(cpu, addr); /* m16int */
             if (reg == 2) { fpu_compare(cpu, ST(cpu, 0), b); }
             else if (reg == 3) { fpu_compare(cpu, ST(cpu, 0), b); fpu_pop(cpu); }
-            else fpu_setst(cpu, 0, fpu_arith((int)reg, ST(cpu, 0), b));
+            else fpu_setst(cpu, 0, fpu_arith(cpu, (int)reg, ST(cpu, 0), b));
         } else {
             if (modrm == 0xD9) { fpu_compare(cpu, ST(cpu, 0), ST(cpu, 1)); fpu_pop(cpu); fpu_pop(cpu); } /* FCOMPP */
             else {
                 int o = (int)reg;
                 long double a = ST(cpu, rm), b = ST(cpu, 0);
-                fpu_setst(cpu, (int)rm, fpu_arith(o, a, b));
+                fpu_setst(cpu, (int)rm, fpu_arith(cpu, o, a, b));
                 fpu_pop(cpu);
             }
         }
