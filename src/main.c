@@ -152,7 +152,7 @@ static int has_ext_ci(const char *p, const char *ext){
 
 int main(int argc, char **argv){
     const char *dump = NULL, *guest = NULL, *hdi = NULL;
-    unsigned frames = 0, max_frames = 900;
+    unsigned frames = 0, max_frames = 0xffffffff;
     for(int i=1;i<argc;i++){
         if(strcmp(argv[i],"--dump-bmp")==0 && i+1<argc) dump = argv[++i];
         else if(strcmp(argv[i],"--hdi")==0 && i+1<argc) hdi = argv[++i];
