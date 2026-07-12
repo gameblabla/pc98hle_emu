@@ -3507,6 +3507,21 @@ static void execute_instruction(CPUState* cpu) {
             }
             break;
         }
+        /* ADC AL, imm8 */
+        case 0x14: {
+            u8 imm = read8(cpu, cpu->regs.eip++);
+            u8 cf = GET_CF(cpu) ? 1 : 0;
+            u8 dst = (u8)(cpu->regs.eax & 0xFF);
+            u16 full = (u16)dst + (u16)imm + cf;
+            u8 res = (u8)full;
+            cpu->regs.eax = (cpu->regs.eax & 0xFFFFFF00u) | res;
+            SET_CF(cpu, full > 0xFF);
+            SET_ZF(cpu, res == 0);
+            SET_SF(cpu, res & 0x80);
+            SET_OF(cpu, (~(dst ^ imm) & (dst ^ res) & 0x80));
+            SET_PF(cpu, res);
+            break;
+        }
         /* ADC EAX, imm32 */
         case 0x15: {
             u32 cf = GET_CF(cpu) ? 1 : 0;
@@ -3534,6 +3549,24 @@ static void execute_instruction(CPUState* cpu) {
                 SET_OF(cpu, ((~(src ^ imm) & (src ^ res) & 0x80000000) != 0));
                 SET_PF(cpu, res);
             }
+            break;
+        }
+        /* SBB Eb, Gb */
+        case 0x18: {
+            u8 modrm = read8(cpu, cpu->regs.eip++);
+            ModRMResult m = decode_modrm32(cpu, modrm);
+            u8 reg = (modrm >> 3) & 0x07;
+            u8 src = *get_reg8(cpu, reg) & 0xFF;
+            u8 val = read_rm8(cpu, &m, modrm);
+            u8 cf = GET_CF(cpu) ? 1 : 0;
+            u8 sub = src + cf;
+            u8 res = val - sub;
+            write_rm8(cpu, &m, modrm, res);
+            SET_CF(cpu, (val < src) || (cf && val <= src));
+            SET_ZF(cpu, res == 0);
+            SET_SF(cpu, res & 0x80);
+            SET_OF(cpu, ((val ^ sub) & (val ^ res) & 0x80));
+            SET_PF(cpu, res);
             break;
         }
         /* SBB Ev, Gv */

@@ -70,17 +70,22 @@ the unmodified binary.
 `qslow.exe` boots the Quake engine end-to-end and **renders through PEGC**: it
 enters protected mode, runs the DJGPP crt0, mounts `id1/pak0.pak` (339 files),
 loads the palette/colormap, allocates the surface cache, executes `quake.rc` /
-`default.cfg`, enters the demo loop, and loads the first demo map
-(`maps/e1m3.bsp`, "the Necropolis"). The console and id logo are displayed at
-640×400×8 via the 256-colour linear framebuffer (see
-`validation/qslow_console.png`). The software 3D renderer runs (textured-span
-and masked-blit paths execute against the offscreen view buffer).
+`default.cfg`, enters the demo loop, loads the first demo map
+(`maps/e1m3.bsp`, "the Necropolis"), completes the signon handshake, precaches
+all entity models, and **plays `demo1.dem` as a live 3D scene** through PEGC:
+the console retracts, the software renderer draws the animated world, weapon
+viewmodel, HUD and pickup messages, and the camera/enemies move frame-to-frame
+(see `validation/qslow_demo_playing.png`). Rendered at 640×400×8 via the
+256-colour linear framebuffer.
 
-Known limitation: interactive/demo 3D playback does not advance — the client's
-demo/signon message processing stalls after the map loads, so the world state
-stays frozen and the console never retracts. The emulator's frame pacing (PEGC
-vsync on port 0xA0) and blit path are correct; the stall is inside Quake's demo
-parse and needs further instruction-level bisection of `CL_ParseServerMessage`.
+Fixed (the former "3D playback frozen" bug): the CPU decoder was missing opcode
+`0x18` (`SBB r/m8, r8`). The Quake binary hits it via the GCC `cmp; sbb reg,reg`
+carry-mask idiom in a precache/table-build loop reached during signon; the
+unimplemented opcode halted the CPU exactly there, so the demo never advanced.
+Adding `case 0x18` (and the also-missing `0x14`, `ADC AL, imm8`) to
+`src/cpu/i386.c` unblocked full demo playback. Verified: frame-dump md5s differ
+across frames 200/240/280, and the demo's `svc_print` events
+(`You got the shells`, `You got the Grenade Launcher`) now reach the console.
 
 ## Running
 
