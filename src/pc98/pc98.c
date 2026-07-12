@@ -1507,6 +1507,7 @@ int pc98_load_djgpp(PC98 *m, const char *path){
     c->regs.esp=DJ_STACK_TOP;
     c->regs.eflags=0x00000202u;
     c->regs.cr0 |= 1u; /* PE */
+    c->flat_mmio=TRUE;   /* legacy PC-98 VRAM window is flat program RAM */
     c->halted=false;
     fpu_reset(c);
 

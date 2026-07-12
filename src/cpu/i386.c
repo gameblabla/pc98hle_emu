@@ -100,6 +100,11 @@ static inline void dbg_dib_write(CPUState* cpu, u32 addr) {
 static inline BOOL is_pc98_graphics_mmio(CPUState* cpu, u32 addr) {
     if (!cpu->mmio_read && !cpu->mmio_write) return FALSE;
     addr &= (cpu->memory_size - 1);
+    if (cpu->flat_mmio) {
+        /* Flat DJGPP program: legacy planar VRAM is flat RAM (program code
+           lives there); only the PEGC control registers remain mapped. */
+        return (addr >= 0xE0100u && addr < 0xE0104u);
+    }
     return ((addr >= 0xA8000u && addr < 0xC0000u) ||
             (addr >= 0xE0000u && addr < 0xE8000u));
 }

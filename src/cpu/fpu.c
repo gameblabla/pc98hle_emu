@@ -9,9 +9,6 @@
 #include "fpu.h"
 #include <string.h>
 #include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
-static int fpu_dbg(void){ static int v=-1; if(v<0) v=getenv("PC98_FPU_DEBUG")?1:0; return v; }
 
 /* Status-word condition-code bits. */
 #define SW_C0 0x0100
@@ -131,10 +128,15 @@ static long double fpu_arith(CPUState* cpu, int op, long double a, long double b
     return fpu_prec(cpu, r);
 }
 
+/* x87 encoding quirk: for the DC and DE register-form escapes, the reg field's
+   FSUB/FSUBR and FDIV/FDIVR meanings are swapped versus the memory form, because
+   the destination is ST(i) rather than ST(0).  Map reg 4<->5 and 6<->7 (ADD/MUL,
+   being commutative, are unaffected). */
+static inline int fpu_dcde_op(unsigned reg) { return (reg >= 4u) ? (int)(reg ^ 1u) : (int)reg; }
+
 void fpu_op(CPUState* cpu, u8 op, u8 modrm, u32 addr, int is_mem) {
     unsigned reg = (modrm >> 3) & 7u;
     unsigned rm  = modrm & 7u;
-
     switch (op) {
     case 0xD8: /* arithmetic with m32real or ST(i), result in ST(0) */
         {
@@ -244,10 +246,9 @@ void fpu_op(CPUState* cpu, u8 op, u8 modrm, u32 addr, int is_mem) {
             else if (reg == 3) { fpu_compare(cpu, ST(cpu, 0), b); fpu_pop(cpu); }
             else fpu_setst(cpu, 0, fpu_arith(cpu, (int)reg, ST(cpu, 0), b));
         } else {
-            int o = (int)reg;
             long double a = ST(cpu, rm), b = ST(cpu, 0);
-            if (o == 2 || o == 3) { fpu_compare(cpu, ST(cpu, 0), ST(cpu, rm)); if (o == 3) fpu_pop(cpu); }
-            else fpu_setst(cpu, (int)rm, fpu_arith(cpu, o, a, b));
+            if (reg == 2 || reg == 3) { fpu_compare(cpu, ST(cpu, 0), ST(cpu, rm)); if (reg == 3) fpu_pop(cpu); }
+            else fpu_setst(cpu, (int)rm, fpu_arith(cpu, fpu_dcde_op(reg), a, b));
         }
         break;
 
@@ -279,9 +280,8 @@ void fpu_op(CPUState* cpu, u8 op, u8 modrm, u32 addr, int is_mem) {
         } else {
             if (modrm == 0xD9) { fpu_compare(cpu, ST(cpu, 0), ST(cpu, 1)); fpu_pop(cpu); fpu_pop(cpu); } /* FCOMPP */
             else {
-                int o = (int)reg;
                 long double a = ST(cpu, rm), b = ST(cpu, 0);
-                fpu_setst(cpu, (int)rm, fpu_arith(cpu, o, a, b));
+                fpu_setst(cpu, (int)rm, fpu_arith(cpu, fpu_dcde_op(reg), a, b));
                 fpu_pop(cpu);
             }
         }

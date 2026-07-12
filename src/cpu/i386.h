@@ -115,6 +115,12 @@ typedef struct CPUState {
 
     /* x87 FPU */
     X87State x87;
+
+    /* When set (DJGPP flat-mode programs), the legacy PC-98 planar graphics
+       MMIO windows (0xA8000-0xC0000, 0xE0000-0xE8000) are treated as plain
+       flat RAM, since the program image and heap occupy that linear range.
+       Only the PEGC control registers at 0xE0100/0xE0102 stay memory-mapped. */
+    BOOL flat_mmio;
 } CPUState;
 
 /* CPU functions */

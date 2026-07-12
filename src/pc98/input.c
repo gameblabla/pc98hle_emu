@@ -21,6 +21,10 @@ void pc98_poll_input(PC98 *m){
     memset(m->key_groups, 0, sizeof(m->key_groups));
     memset(m->mem + PC98_BIOS_KEY_BITMAP, 0, PC98_BIOS_KEY_BYTES);
     Uint8 *keys = SDL_GetKeyState(NULL);
+    if(!keys){ /* keyboard state not yet available (e.g. headless/dummy) */
+        while(SDL_PollEvent(&e)) if(e.type == SDL_QUIT) m->running = 0;
+        return;
+    }
 
     if(keys[SDLK_ESCAPE]){ m->key_groups[0] |= 0x01; pc98_set_keycode(m,0x00,1); }
     if(keys[SDLK_1])     { m->key_groups[0] |= 0x02; pc98_set_keycode(m,0x01,1); }
