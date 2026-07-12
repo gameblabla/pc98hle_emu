@@ -1,6 +1,7 @@
 #include "pc98/pc98.h"
 #include "pc98/cgrom.h"
 #include "cpu/fpu.h"
+#include "cpu/native_x86.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1161,7 +1162,7 @@ static void pc98_csi_final(PC98 *m, unsigned char final){
 int pc98_init(PC98 *m, int scale){
     memset(m, 0, sizeof(*m));
     m->scale = scale < 1 ? 1 : scale;
-    m->mem = (u8*)calloc(1, PC98_MEM_SIZE);
+    m->mem = (u8*)native_x86_alloc(PC98_MEM_SIZE);
     if(!m->mem) return 0;
     if(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER) < 0){ fprintf(stderr,"SDL_Init: %s\n", SDL_GetError()); return 0; }
     m->screen = SDL_SetVideoMode(PC98_GFX_W*m->scale, PC98_GFX_H*m->scale, 32, SDL_SWSURFACE);
@@ -1198,7 +1199,7 @@ void pc98_destroy(PC98 *m){
 #ifndef USE_LOCAL_SDL_STUB
     if(m->screen) SDL_FreeSurface(m->screen);
 #endif
-    SDL_Quit(); free(m->mem);
+    SDL_Quit(); native_x86_free(m->mem, PC98_MEM_SIZE);
 }
 
 static void setup_com_regs(PC98 *m){
@@ -2236,11 +2237,42 @@ static int pc98_try_deliver_crtv_irq(PC98 *m){
     return 1;
 }
 
+/* Native execution is opt-in (PC98_NATIVE=1) and only ever applies to the
+   32-bit flat DJGPP model; 16-bit real-mode guests always run the interpreter,
+   which native_x86_run() enforces by returning NATIVE_INELIGIBLE. */
+static int pc98_native_enabled(void){
+    static int cached = -1;
+    if(cached < 0){
+        const char *e = getenv("PC98_NATIVE");
+        cached = (e && *e && *e != '0') ? 1 : 0;
+    }
+    return cached;
+}
+
 static void pc98_run_cpu_until(PC98 *m, u64 target_cycle, unsigned safety){
+    int use_native = pc98_native_enabled() && native_x86_available();
     for(unsigned i=0;
         i<safety && m->running && !m->cpu.halted && m->cpu.cycle_count < target_cycle;
         i++){
-        i386_step(&m->cpu);
+        if(use_native){
+            /* The PEGC control latches are MMIO for the interpreter but plain
+               RAM to a native burst; publish them before the burst and read
+               back any change afterwards so rendering stays correct. */
+            m->mem[0xE0100] = m->pegc_pixelmode;
+            m->mem[0xE0102] = m->pegc_fb_enable;
+            int r = native_x86_run(&m->cpu);
+            if(r == NATIVE_INELIGIBLE){
+                i386_step(&m->cpu);
+            } else {
+                u8 pm = m->mem[0xE0100] & 1u, fe = m->mem[0xE0102] & 1u;
+                if(pm != m->pegc_pixelmode) pc98_mmio_write(0xE0100, pm, 1);
+                if(fe != m->pegc_fb_enable) pc98_mmio_write(0xE0102, fe, 1);
+                if(r == NATIVE_TRAP) i386_step(&m->cpu);       /* service faulting insn */
+                else m->cpu.cycle_count += 256;                /* watchdog: bound frame */
+            }
+        } else {
+            i386_step(&m->cpu);
+        }
         pc98_try_deliver_crtv_irq(m);
     }
 }

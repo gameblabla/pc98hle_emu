@@ -9,7 +9,7 @@ else
 CFLAGS += $(shell sdl-config --cflags)
 LIBS = $(shell sdl-config --libs) -lm -ldl
 endif
-SRCS = src/main.c src/pc98/pc98.c src/pc98/cgrom.c src/pc98/hdi.c src/pc98/zx0.c src/pc98/render.c src/pc98/input.c src/cpu/i386.c src/cpu/fpu.c $(SDL_STUB_SRCS)
+SRCS = src/main.c src/pc98/pc98.c src/pc98/cgrom.c src/pc98/hdi.c src/pc98/zx0.c src/pc98/render.c src/pc98/input.c src/cpu/i386.c src/cpu/fpu.c src/cpu/native_x86.c $(SDL_STUB_SRCS)
 OBJS = $(SRCS:.c=.o)
 TARGET = pc98_hle
 all: $(TARGET)
