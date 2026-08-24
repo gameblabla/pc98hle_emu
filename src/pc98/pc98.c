@@ -2781,11 +2781,16 @@ static int pc98_native_enabled(void){
     return cached;
 }
 
+static PC98ExecHook g_exec_hook;
+
+void pc98_set_exec_hook(PC98ExecHook hook){ g_exec_hook = hook; }
+
 static void pc98_run_cpu_until(PC98 *m, u64 target_cycle, unsigned safety){
     int use_native = pc98_native_enabled() && native_x86_available();
     for(unsigned i=0;
         i<safety && m->running && !m->cpu.halted && m->cpu.cycle_count < target_cycle;
         i++){
+        if(g_exec_hook) g_exec_hook(&m->cpu);
         if(use_native){
             /* The PEGC control latches are MMIO for the interpreter but plain
                RAM to a native burst; publish them before the burst and read

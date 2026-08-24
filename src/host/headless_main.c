@@ -1,0 +1,276 @@
+#include "host/session.h"
+#include "host/mcp.h"
+#include "host/dbg.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Headless front end.  Links the local SDL stub only, so it needs no
+   graphics, audio or input libraries at all: every output leaves through
+   a file (PNG, Matroska, WAV, memory dump) or through the MCP server. */
+
+#define DEFAULT_SF2 "General_User.sf2"
+#define DEFAULT_DISASM_COUNT 16u
+#define PNG_PATH_MAX 512
+
+typedef struct {
+    unsigned frames;
+    const char *png;
+    const char *png_dir;
+    unsigned png_every;
+    const char *record;
+    int record_audio;
+    const char *wav;
+    const char *dump_mem;
+    u32 dump_addr, dump_len;
+    const char *dump_vram;
+    const char *cov_out;
+    int cov;
+    int trace;
+    unsigned step;
+    const char *disasm;
+    const char *asm_text;
+    u32 asm_addr;
+    int asm_write;
+    int mcp;
+    unsigned progress;
+} Options;
+
+static void usage(const char *argv0){
+    fprintf(stderr,
+"usage: %s [options] <image.hdi|.fdi|program.exe> [second-image]\n"
+"\n"
+"machine:\n"
+"  --disk-b PATH        second floppy/hard disk image as drive B:\n"
+"  --cpu-mhz MHZ        CPU clock (default 16)\n"
+"  --gdc-clock 2.5|5    uPD7220 dot clock DIP switch (default 2.5)\n"
+"  --sf2 PATH           SoundFont for the MIDI device (default %s)\n"
+"  --insn-budget N      instructions per video frame; overrides --cpu-mhz\n"
+"  --frames N           frames to run (default 0)\n"
+"\n"
+"capture:\n"
+"  --png PATH           write the final frame as PNG\n"
+"  --png-dir DIR        write periodic PNGs into DIR\n"
+"  --png-every N        PNG interval in frames (default 50)\n"
+"  --record OUT.mkv     record ZMBV video in a Matroska file\n"
+"  --record-audio       add a PCM audio track to the recording\n"
+"  --wav OUT.wav        write the sound output as a WAV file\n"
+"\n"
+"inspection:\n"
+"  --dump-mem OUT.bin   dump guest RAM after the run\n"
+"  --dump-range ADDR:LEN  restrict --dump-mem to a range\n"
+"  --dump-vram OUT.bin  dump the planar graphics VRAM\n"
+"  --disasm ADDR[:N]    disassemble N instructions (ADDR 'pc' for the PC)\n"
+"  --asm \"INSN\"         assemble one instruction\n"
+"  --asm-at ADDR        address for --asm (default: the PC)\n"
+"  --asm-write          patch the assembled bytes into guest memory\n"
+"  --step N             single-step N instructions instead of running frames\n"
+"  --trace              disassemble each instruction while stepping\n"
+"  --cov                record executed-byte coverage\n"
+"  --cov-out OUT.bin    write the coverage bitmap\n"
+"  --progress N         log CPU state every N frames\n"
+"  --mcp                serve the MCP tool protocol on stdin/stdout\n",
+        argv0, DEFAULT_SF2);
+}
+
+static int parse_u32(const char *s, u32 *out){
+    if(!s || !*s) return 0;
+    char *end = NULL;
+    unsigned long v = strtoul(s,&end,0);
+    if(end == s) return 0;
+    *out = (u32)v;
+    return 1;
+}
+
+static void cov_hook(CPUState *cpu){
+    DbgInsn insn;
+    dbg_cov_mark(cpu->regs.eip,dbg_disasm(cpu->memory,cpu->memory_size,cpu->regs.eip,DBG_BITS_16,&insn));
+}
+
+static void run_disasm(Session *s, const char *spec){
+    u32 addr = session_pc(s);
+    unsigned count = DEFAULT_DISASM_COUNT;
+
+    char buf[64];
+    snprintf(buf,sizeof(buf),"%s",spec);
+    char *colon = strchr(buf,':');
+    if(colon){
+        *colon = 0;
+        u32 n;
+        if(parse_u32(colon+1,&n) && n) count = n;
+    }
+    if(strcmp(buf,"pc") != 0) parse_u32(buf,&addr);
+
+    for(unsigned i=0;i<count;i++){
+        DbgInsn insn;
+        unsigned len = dbg_disasm(s->m.mem,PC98_MEM_SIZE,addr,session_bits(s),&insn);
+        char hex[40] = "";
+        for(unsigned b=0;b<len && b<8;b++) snprintf(hex+strlen(hex),sizeof(hex)-strlen(hex),"%02x",insn.bytes[b]);
+        printf("%08x  %-16s %s\n",addr,hex,insn.text);
+        addr += len;
+    }
+}
+
+static void run_asm(Session *s, const Options *o){
+    u32 addr = o->asm_addr ? o->asm_addr : session_pc(s);
+    u8 bytes[16];
+    char err[128] = "";
+
+    unsigned n = dbg_asm(o->asm_text,addr,session_bits(s),bytes,sizeof(bytes),err,sizeof(err));
+    if(!n){ fprintf(stderr,"asm: %s\n",err); return; }
+
+    printf("%08x ",addr);
+    for(unsigned i=0;i<n;i++) printf("%02x",bytes[i]);
+    printf("  %s\n",o->asm_text);
+
+    if(!o->asm_write) return;
+    if(addr + n > PC98_MEM_SIZE){ fprintf(stderr,"asm: patch address out of range\n"); return; }
+    memcpy(s->m.mem + addr,bytes,n);
+    printf("patched %u bytes at %08x\n",n,addr);
+}
+
+static void run_trace(Session *s, unsigned insns){
+    for(unsigned i=0;i<insns && !s->m.cpu.halted;i++){
+        u32 pc = session_pc(s);
+        DbgInsn insn;
+        dbg_disasm(s->m.mem,PC98_MEM_SIZE,pc,session_bits(s),&insn);
+        printf("%08x  %s\n",pc,insn.text);
+        session_step(s,1);
+    }
+}
+
+/* Frames are advanced one at a time so periodic PNG dumps and progress
+   logging can interleave with the session's own capture sinks. */
+static void run_frames(Session *s, const Options *o){
+    for(unsigned i=0;i<o->frames && s->m.running;i++){
+        session_run(s,1);
+
+        if(o->png_dir && (s->frames % o->png_every) == 0){
+            char path[PNG_PATH_MAX];
+            snprintf(path,sizeof(path),"%s/frame%06u.png",o->png_dir,s->frames);
+            if(!session_screenshot(s,path)) fprintf(stderr,"could not write %s\n",path);
+        }
+        if(o->progress && (s->frames % o->progress) == 0){
+            fprintf(stderr,"frame=%u eip=%08x cs=%04x cycles=%llu halted=%d\n",
+                    s->frames,s->m.cpu.regs.eip,s->m.cpu.regs.cs,
+                    (unsigned long long)s->m.cpu.cycle_count,s->m.cpu.halted);
+        }
+    }
+}
+
+int main(int argc, char **argv){
+    SessionConfig cfg;
+    memset(&cfg,0,sizeof(cfg));
+    cfg.sf2 = DEFAULT_SF2;
+    cfg.cpu_mhz = 16.0;
+    cfg.gdc_clock = PC98_GDC_CLOCK_2_5MHZ;
+
+    Options o;
+    memset(&o,0,sizeof(o));
+    o.png_every = 50;
+
+    const char *positional[2] = { NULL, NULL };
+    unsigned positional_count = 0;
+
+    for(int i=1;i<argc;i++){
+        const char *a = argv[i];
+        int has_value = i+1 < argc;
+
+        if(strcmp(a,"--help") == 0 || strcmp(a,"-h") == 0){ usage(argv[0]); return 0; }
+        else if(strcmp(a,"--disk-b") == 0 && has_value) cfg.disk_b = argv[++i];
+        else if(strcmp(a,"--sf2") == 0 && has_value) cfg.sf2 = argv[++i];
+        else if(strcmp(a,"--cpu-mhz") == 0 && has_value) cfg.cpu_mhz = strtod(argv[++i],NULL);
+        else if(strcmp(a,"--insn-budget") == 0 && has_value) cfg.insn_budget = (unsigned)strtoul(argv[++i],NULL,0);
+        else if(strcmp(a,"--gdc-clock") == 0 && has_value){
+            const char *v = argv[++i];
+            if(strcmp(v,"5") == 0 || strcmp(v,"5.0") == 0) cfg.gdc_clock = PC98_GDC_CLOCK_5MHZ;
+            else if(strcmp(v,"2.5") == 0) cfg.gdc_clock = PC98_GDC_CLOCK_2_5MHZ;
+            else { fprintf(stderr,"--gdc-clock expects 2.5 or 5\n"); return 1; }
+        }
+        else if(strcmp(a,"--frames") == 0 && has_value) o.frames = (unsigned)strtoul(argv[++i],NULL,0);
+        else if(strcmp(a,"--png") == 0 && has_value) o.png = argv[++i];
+        else if(strcmp(a,"--png-dir") == 0 && has_value) o.png_dir = argv[++i];
+        else if(strcmp(a,"--png-every") == 0 && has_value) o.png_every = (unsigned)strtoul(argv[++i],NULL,0);
+        else if(strcmp(a,"--record") == 0 && has_value) o.record = argv[++i];
+        else if(strcmp(a,"--record-audio") == 0) o.record_audio = 1;
+        else if(strcmp(a,"--wav") == 0 && has_value) o.wav = argv[++i];
+        else if(strcmp(a,"--dump-mem") == 0 && has_value) o.dump_mem = argv[++i];
+        else if(strcmp(a,"--dump-range") == 0 && has_value){
+            char spec[64];
+            snprintf(spec,sizeof(spec),"%s",argv[++i]);
+            char *colon = strchr(spec,':');
+            if(!colon){ fprintf(stderr,"--dump-range expects ADDR:LEN\n"); return 1; }
+            *colon = 0;
+            if(!parse_u32(spec,&o.dump_addr) || !parse_u32(colon+1,&o.dump_len)){
+                fprintf(stderr,"--dump-range expects ADDR:LEN\n");
+                return 1;
+            }
+        }
+        else if(strcmp(a,"--dump-vram") == 0 && has_value) o.dump_vram = argv[++i];
+        else if(strcmp(a,"--disasm") == 0 && has_value) o.disasm = argv[++i];
+        else if(strcmp(a,"--asm") == 0 && has_value) o.asm_text = argv[++i];
+        else if(strcmp(a,"--asm-at") == 0 && has_value) parse_u32(argv[++i],&o.asm_addr);
+        else if(strcmp(a,"--asm-write") == 0) o.asm_write = 1;
+        else if(strcmp(a,"--step") == 0 && has_value) o.step = (unsigned)strtoul(argv[++i],NULL,0);
+        else if(strcmp(a,"--trace") == 0) o.trace = 1;
+        else if(strcmp(a,"--cov") == 0) o.cov = 1;
+        else if(strcmp(a,"--cov-out") == 0 && has_value){ o.cov_out = argv[++i]; o.cov = 1; }
+        else if(strcmp(a,"--progress") == 0 && has_value) o.progress = (unsigned)strtoul(argv[++i],NULL,0);
+        else if(strcmp(a,"--mcp") == 0) o.mcp = 1;
+        else if(a[0] != '-' && positional_count < 2) positional[positional_count++] = a;
+        else fprintf(stderr,"ignoring argument: %s\n",a);
+    }
+
+    if(!o.png_every) o.png_every = 1;
+
+    /* The first path is a disk image or a bare executable; a second one is
+       always drive B:. */
+    if(positional[0]){
+        if(session_path_is_disk(positional[0])) cfg.disk_a = positional[0];
+        else cfg.program = positional[0];
+    }
+    if(positional[1] && !cfg.disk_b) cfg.disk_b = positional[1];
+
+    Session s;
+    if(!session_open(&s,&cfg)) return 1;
+
+    if(o.cov){
+        if(!dbg_cov_enable(PC98_MEM_SIZE)){ fprintf(stderr,"could not allocate coverage map\n"); session_close(&s); return 1; }
+        pc98_set_exec_hook(cov_hook);
+    }
+    if(o.wav && !session_wav_start(&s,o.wav)) fprintf(stderr,"could not open %s\n",o.wav);
+    if(o.record && !session_record_start(&s,o.record,o.record_audio)){
+        fprintf(stderr,"could not open %s\n",o.record);
+    }
+
+    if(o.step){
+        if(o.trace) run_trace(&s,o.step);
+        else session_step(&s,o.step);
+    }
+    run_frames(&s,&o);
+
+    if(o.disasm) run_disasm(&s,o.disasm);
+    if(o.asm_text) run_asm(&s,&o);
+
+    session_record_stop(&s);
+    session_wav_stop(&s);
+
+    if(o.png && !session_screenshot(&s,o.png)) fprintf(stderr,"could not write %s\n",o.png);
+    if(o.dump_mem && !session_dump_mem(&s,o.dump_mem,o.dump_addr,o.dump_len)){
+        fprintf(stderr,"could not write %s\n",o.dump_mem);
+    }
+    if(o.dump_vram && !session_dump_vram(&s,o.dump_vram)) fprintf(stderr,"could not write %s\n",o.dump_vram);
+    if(o.cov){
+        fprintf(stderr,"coverage: %llu bytes executed\n",(unsigned long long)dbg_cov_bytes());
+        if(o.cov_out && !dbg_cov_save(o.cov_out)) fprintf(stderr,"could not write %s\n",o.cov_out);
+    }
+
+    int rc = 0;
+    if(o.mcp) rc = mcp_serve(&s);
+
+    pc98_set_exec_hook(NULL);
+    dbg_cov_disable();
+    session_close(&s);
+    return rc;
+}

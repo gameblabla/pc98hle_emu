@@ -276,6 +276,11 @@ enum PC98MouseButton {
     PC98_MOUSE_RIGHT,
 };
 
+/* Called with the CPU state before every emulated instruction.  The headless
+   front end uses it for execution coverage; NULL disables it. */
+typedef void (*PC98ExecHook)(CPUState *cpu);
+void pc98_set_exec_hook(PC98ExecHook hook);
+
 int pc98_init(PC98 *m, int scale);
 void pc98_set_gdc_clock(PC98 *m, enum PC98GdcClock clock);
 void pc98_destroy(PC98 *m);

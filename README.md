@@ -36,6 +36,37 @@ kept in `src/np2/LICENSE.txt`.
   `PC98_FAST` batch runs, where no audio device is opened.
 - `--frames <n>`, `--dump-bmp <file>`: batch/validation helpers.
 
+## Headless front end
+
+`make headless` builds `pc98_headless`, a separate binary that links no SDL at
+all (only the in-tree stub) and needs no graphics, audio, or input libraries.
+Everything it produces leaves through a file or through its MCP server.
+
+    ./pc98_headless variable_geo_2.hdi --frames 600 \
+        --png shot.png --record run.mkv --record-audio --cov-out cov.bin
+
+Capture:
+
+- `--png <file>`, `--png-dir <dir>`, `--png-every <n>`: PNG stills.
+- `--record <file.mkv>` (`--record-audio`): ZMBV video in a Matroska file,
+  playable by ffmpeg/mpv/VLC.
+- `--wav <file>`: sound board output.
+
+Inspection:
+
+- `--dump-mem <file>` with optional `--dump-range ADDR:LEN`, `--dump-vram <file>`.
+- `--disasm ADDR[:N]`: disassemble N instructions; `ADDR` may be `pc`.
+- `--asm "INSN"` with `--asm-at ADDR` and `--asm-write`: assemble and patch.
+- `--step N` and `--trace`: single-step, optionally printing each instruction.
+- `--cov` / `--cov-out <file>`: executed-byte coverage, one bit per guest byte.
+- `--progress N`: periodic CPU state on stderr.
+
+`--mcp` serves the Model Context Protocol over stdin/stdout after the run, so
+an AI client can drive the machine with `emu_run`, `emu_step`, `emu_key`,
+`cpu_regs`, `disasm`, `reasm`, `mem_read`, `mem_write`, `mem_dump`,
+`screenshot`, `record_start`, `record_stop`, `cov_enable`, `cov_stats`, and
+`cov_save`.
+
 ## Controls
 
 Keys use the corresponding PC-98 layout. Alt is GRPH; Pause is STOP; Print is
