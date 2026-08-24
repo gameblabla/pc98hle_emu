@@ -85,6 +85,78 @@ done:
     return ok;
 }
 
+/* ---- audio output ---------------------------------------------------
+   The OPNA is rendered a video frame at a time on the emulator thread and
+   handed to SDL's callback through a ring buffer. */
+
+/* Recording the same stream to a WAV makes the FM output checkable in the
+   headless validation runs, where SDL's audio device is not open. */
+static FILE *g_wav = NULL;
+static unsigned long g_wav_pairs = 0;
+
+#define AUDIO_RATE   44100
+#define AUDIO_RING   32768   /* stereo sample pairs */
+
+static s16 g_audio_ring[AUDIO_RING * 2];
+static volatile unsigned g_audio_write;
+static volatile unsigned g_audio_read;
+
+static void audio_callback(void *userdata, Uint8 *stream, int len){
+    (void)userdata;
+    s16 *out = (s16*)stream;
+    unsigned pairs = (unsigned)len / 4u;
+    for(unsigned i=0;i<pairs;i++){
+        if(g_audio_read == g_audio_write){ out[i*2]=0; out[i*2+1]=0; continue; }
+        unsigned idx = g_audio_read % AUDIO_RING;
+        out[i*2] = g_audio_ring[idx*2];
+        out[i*2+1] = g_audio_ring[idx*2+1];
+        g_audio_read++;
+    }
+}
+
+static void audio_push_frame(PC98 *m, unsigned pairs, int to_device){
+    static s16 scratch[AUDIO_RATE];   /* one video frame is far smaller */
+    if(pairs > AUDIO_RATE/2u) pairs = AUDIO_RATE/2u;
+    pc98_render_audio(m, scratch, pairs);
+    if(g_wav){ fwrite(scratch,4,pairs,g_wav); g_wav_pairs += pairs; }
+    if(!to_device) return;
+    SDL_LockAudio();
+    unsigned queued = g_audio_write - g_audio_read;
+    if(queued + pairs > AUDIO_RING){ SDL_UnlockAudio(); return; }  /* drop rather than wrap */
+    for(unsigned i=0;i<pairs;i++){
+        unsigned idx = (g_audio_write + i) % AUDIO_RING;
+        g_audio_ring[idx*2] = scratch[i*2];
+        g_audio_ring[idx*2+1] = scratch[i*2+1];
+    }
+    g_audio_write += pairs;
+    SDL_UnlockAudio();
+}
+
+
+static void wav_open(const char *path, unsigned rate){
+    g_wav = fopen(path,"wb");
+    if(!g_wav){ perror("wav"); return; }
+    u8 hdr[44];
+    memset(hdr,0,sizeof(hdr));
+    memcpy(hdr,"RIFF",4); memcpy(hdr+8,"WAVEfmt ",8);
+    hdr[16]=16; hdr[20]=1; hdr[22]=2;
+    hdr[24]=(u8)rate; hdr[25]=(u8)(rate>>8); hdr[26]=(u8)(rate>>16); hdr[27]=(u8)(rate>>24);
+    unsigned byterate=rate*4u;
+    hdr[28]=(u8)byterate; hdr[29]=(u8)(byterate>>8); hdr[30]=(u8)(byterate>>16); hdr[31]=(u8)(byterate>>24);
+    hdr[32]=4; hdr[34]=16;
+    memcpy(hdr+36,"data",4);
+    fwrite(hdr,1,sizeof(hdr),g_wav);
+}
+
+static void wav_close(void){
+    if(!g_wav) return;
+    unsigned long bytes = g_wav_pairs * 4u;
+    unsigned long riff = bytes + 36u;
+    fseek(g_wav,4,SEEK_SET); fwrite(&riff,4,1,g_wav);
+    fseek(g_wav,40,SEEK_SET); fwrite(&bytes,4,1,g_wav);
+    fclose(g_wav); g_wav=NULL;
+}
+
 typedef struct AutoKeyEvent {
     unsigned start;
     unsigned end;
@@ -151,7 +223,7 @@ static int has_ext_ci(const char *p, const char *ext){
 }
 
 int main(int argc, char **argv){
-    const char *dump = NULL, *guest = NULL, *hdi = NULL;
+    const char *dump = NULL, *guest = NULL, *hdi = NULL, *wav_path = NULL;
     unsigned frames = 0, max_frames = 0xffffffff;
     /* PC-98 machines boot the GDC at either dot clock; the DIP switch tells
        the guest which one, and titles program their display pitch from it.
@@ -160,10 +232,15 @@ int main(int argc, char **argv){
     /* 16MHz is the slowest 386 PC-98 that runs VG2's opening without dropping
        VSync frames; beyond it the title is display-locked and plays the same. */
     double cpu_mhz = 16.0;
+    /* Load VG2's real FMP3/MIMIC/PCM4DRV TSRs instead of stubbing INT D2h. */
+    int fm_driver = 0;
     for(int i=1;i<argc;i++){
         if(strcmp(argv[i],"--dump-bmp")==0 && i+1<argc) dump = argv[++i];
         else if(strcmp(argv[i],"--hdi")==0 && i+1<argc) hdi = argv[++i];
         else if(strcmp(argv[i],"--frames")==0 && i+1<argc) max_frames = (unsigned)strtoul(argv[++i],0,0);
+        else if(strcmp(argv[i],"--wav")==0 && i+1<argc) wav_path = argv[++i];
+        else if(strcmp(argv[i],"--fm-driver")==0) fm_driver = 1;
+        else if(strcmp(argv[i],"--no-fm-driver")==0) fm_driver = 0;
         else if(strcmp(argv[i],"--cpu-mhz")==0 && i+1<argc){
             cpu_mhz = strtod(argv[++i],NULL);
             if(!(cpu_mhz > 0.0)){ fprintf(stderr,"--cpu-mhz expects a positive clock in MHz\n"); return 1; }
@@ -186,8 +263,10 @@ int main(int argc, char **argv){
 
     PC98 m; if(!pc98_init(&m,1)) return 1; SDL_EnableUNICODE(1);
     pc98_set_gdc_clock(&m, gdc_clock);
+    pc98_set_cpu_hz(&m, cpu_hz);
     if(hdi){
         if(!pc98_mount_hdi(&m,hdi)){ fprintf(stderr,"could not mount HDI %s\n",hdi); return 1; }
+        if(fm_driver) pc98_load_sound_drivers(&m);
         if(!pc98_boot_hdi(&m)){ fprintf(stderr,"could not boot HDI game executable\n"); return 1; }
     }
     else if(guest){ if(!pc98_load_program(&m,guest)){ fprintf(stderr,"could not load %s; using built-in demo\n",guest); pc98_load_builtin_text_demo(&m); } }
@@ -237,6 +316,30 @@ int main(int argc, char **argv){
     const char *ssf=getenv("PC98_SAVE_STATE_FRAME");
     unsigned save_state_frame=ssf ? (unsigned)strtoul(ssf,0,0) : 0xffffffffu;
     int snapshot_saved=0;
+    /* Sound only makes sense when frames are paced in real time. */
+    int audio_open = 0;
+    unsigned audio_pairs_per_frame = (unsigned)((double)AUDIO_RATE / PC98_VSYNC_HZ);
+    if(wav_path && fm_driver){
+        wav_open(wav_path, AUDIO_RATE);
+        pc98_set_audio_rate(&m, AUDIO_RATE);
+    }
+    if(!fast && fm_driver){
+        SDL_AudioSpec want, got;
+        memset(&want,0,sizeof(want));
+        want.freq = AUDIO_RATE;
+        want.format = AUDIO_S16SYS;
+        want.channels = 2;
+        want.samples = 1024;
+        want.callback = audio_callback;
+        if(SDL_OpenAudio(&want,&got) == 0){
+            audio_open = 1;
+            audio_pairs_per_frame = (unsigned)((double)got.freq / PC98_VSYNC_HZ);
+            pc98_set_audio_rate(&m, (unsigned)got.freq);
+            SDL_PauseAudio(0);
+        } else {
+            fprintf(stderr,"SDL_OpenAudio: %s\n", SDL_GetError());
+        }
+    }
     while(m.running && frames < max_frames){
         pc98_poll_input(&m);
         if(ak && frames >= autokey_frame && (!autokey_end_frame || frames < autokey_end_frame))
@@ -246,6 +349,7 @@ int main(int argc, char **argv){
                 apply_autokey(&m, autokey_events[ei].name);
         }
         pc98_run_frame(&m,insn_budget);
+        if(audio_open || g_wav) audio_push_frame(&m, audio_pairs_per_frame, audio_open);
         if(frames >= render_start && (frames % render_every) == 0) pc98_render(&m);
         const char *dd=getenv("PC98_DUMP_FRAMES_DIR");
         if(dd && frames >= dump_start && frames <= dump_end && (frames % dump_interval)==0){
@@ -290,5 +394,7 @@ int main(int argc, char **argv){
     if(memdump){ FILE *mf=fopen(memdump,"wb"); if(mf){ fwrite(m.mem,1,PC98_MEM_SIZE,mf); fclose(mf); } }
     const char *vramdump = getenv("PC98_DUMP_VRAM");
     if(vramdump){ FILE *vf=fopen(vramdump,"wb"); if(vf){ fwrite(m.gfx_vram,1,sizeof(m.gfx_vram),vf); fclose(vf); } }
+    if(audio_open){ SDL_PauseAudio(1); SDL_CloseAudio(); }
+    wav_close();
     pc98_destroy(&m); return 0;
 }

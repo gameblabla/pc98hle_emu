@@ -10,6 +10,7 @@
 #include <SDL/SDL.h>
 #include "pc98/hdi.h"
 #include "pc98/text.h"
+#include "pc98/opna.h"
 
 /* 32 MiB flat address space.  The original PC-98 real-mode games only touch
    the low 1 MiB, but DJGPP/go32 protected-mode programs (e.g. the PC-9821
@@ -50,6 +51,21 @@ typedef struct {
     int cursor_visible;
     int system_line_visible;
     u8 text_screen_mode;
+    /* Resident (TSR) drivers loaded ahead of the game: FMP3 and friends.
+       resident_top is the first paragraph above them, where the game's PSP
+       goes; dos_child_exit ends the loader's private CPU loop. */
+    /* PC-9801-86 sound board.  cpu_hz lets the OPNA convert its master-clock
+       timer periods into the emulator's CPU cycle base. */
+    PC98Opna opna;
+    double cpu_hz;
+    int sound_enabled;
+    int fm_irq_in_service;
+
+    u16 resident_top;
+    int dos_child_active;
+    int dos_child_exit;
+    u8 dos_child_exit_code;
+    u16 dos_child_resident_paras;
     int text_layer_visible;
     int analog_16;
     int display_analog_16;
@@ -228,6 +244,11 @@ void pc98_set_gdc_clock(PC98 *m, enum PC98GdcClock clock);
 void pc98_destroy(PC98 *m);
 int pc98_mount_hdi(PC98 *m, const char *path);
 int pc98_boot_hdi(PC98 *m);
+int pc98_load_sound_drivers(PC98 *m);
+void pc98_set_cpu_hz(PC98 *m, double hz);
+void pc98_set_audio_rate(PC98 *m, unsigned rate);
+/* Fill `frames` interleaved stereo samples from the OPNA. */
+void pc98_render_audio(PC98 *m, s16 *out, unsigned frames);
 int pc98_load_program(PC98 *m, const char *path);
 int pc98_load_djgpp(PC98 *m, const char *path);
 BOOL djgpp_pm_interrupt(PC98 *m, CPUState *cpu, u8 vector);

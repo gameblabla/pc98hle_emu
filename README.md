@@ -12,7 +12,13 @@ Key additions since the title build include:
 - corrected LR=2 GDC scanout and final frame-latching fix for odd-scanline tears;
 - a real PC-98 text layer (master GDC, CRTC row registers, CG-ROM glyphs and
   attribute decoding) composited over the graphics planes;
-- the GDC dot-clock DIP switch on port 31h, selectable with `--gdc-clock`.
+- the GDC dot-clock DIP switch on port 31h, selectable with `--gdc-clock`;
+- a CPU clock tied to the vertical period, so VSync-paced titles run at the
+  rate they were written for (`--cpu-mhz`);
+- the INT 18h CRT display controls, which VG2's opening uses to lift its text
+  mask for the full-width title and character cards;
+- VG2's own resident sound drivers (MIMIC, FMP3, PCM4DRV) loaded as real DOS
+  TSRs, over a PC-9801-86 YM2608 with timers, IRQ 12, FM and SSG.
 
 The supplied NP2Kai source was consulted, especially `vram/makegrph.c`; NP2Kai was not compiled or run.
 
@@ -22,7 +28,34 @@ The supplied NP2Kai source was consulted, especially `vram/makegrph.c`; NP2Kai w
 - `--gdc-clock 2.5|5`: uPD7220 dot clock reported through the port 31h DIP
   switch, defaulting to 2.5MHz.  Titles derive their display pitch and
   parameter-RAM addressing from it; Variable Geo 2 needs 2.5MHz.
+- `--cpu-mhz <n>`: emulated CPU clock, default 16MHz.  One emulator frame is
+  one 56.42Hz vertical period, so this decides how much work the guest gets
+  between retraces.  VG2's opening needs a 386-class machine; above about
+  16MHz it is display-locked and plays identically, and higher values only
+  shorten loading.
+- `--fm-driver`: load `MIMIC.COM`, `FMP3.COM` and `PCM4DRV.COM` from the
+  mounted image as resident TSRs, the way `HDVG2.BAT` does, and emulate the
+  PC-9801-86 sound board they drive.  VG2's opening waits on FMP3's song
+  clock, so without this its scene timing collapses (see below).
+- `--wav <file>`: record the emulated sound board to a WAV file.  Useful in
+  `PC98_FAST` batch runs, where no audio device is opened.
 - `--frames <n>`, `--dump-bmp <file>`: batch/validation helpers.
+
+## Sound
+
+`--fm-driver` runs the game's real driver chain instead of answering INT D2h
+from the HLE.  The emulated board is a PC-9801-86: a YM2608 at 7.987200MHz
+with both timers (`72*(1024-NA)` and `1152*(256-NB)` master clocks), the
+status flags, IRQ 12 through the slave PIC, six FM channels and the three SSG
+tones.  ADPCM, the rhythm samples and MIDI output are not implemented.
+
+This matters beyond audio: VG2's opening is a per-VSync state machine whose
+scene changes wait until FMP3 reports the song has reached a given clock, so
+the driver's timer is what paces the whole sequence.  Which music the driver
+plays depends on the sound board recorded in the game's own `SAVEDATA.DAT`;
+the bundled save selects one of the MIDI modes, so FMP3 keeps time from the
+OPNA timer but emits MIDI rather than FM, and the emulated board stays silent.
+Selecting an FM board in the game's sound options makes it audible.
 
 ## Binaries
 
