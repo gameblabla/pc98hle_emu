@@ -12,6 +12,7 @@ enum {
     VIEW_LEFT = 160,
     VIEW_TOP = 96,
     SECOND_SAD = 0x2030,
+    TEXT_CELL_DOTS = 8,
 };
 
 static PC98 *new_machine(void){
@@ -222,6 +223,44 @@ static int test_partition_boundary(void){
     return 1;
 }
 
+/* A reverse-video cell in colour 0 must paint the whole cell black, masking
+   the graphics layer underneath.  VG2's intro windows its CGs that way. */
+static int test_text_reverse_mask(void){
+    PC98 *m = new_machine();
+    if(!m){
+        return 1;
+    }
+
+    m->gdc_display_pitch = 80;
+    m->text_layer_visible = 1;
+    m->system_line_visible = 1;
+    pc98_text_reset(&m->text);
+    m->mem = calloc(1, PC98_MEM_SIZE);
+    if(!m->mem){
+        free(m);
+        return 1;
+    }
+    m->mem[PC98_TEXT_VRAM_CODE] = ' ';
+    m->mem[PC98_TEXT_VRAM_ATTR] = PC98_TATTR_VISIBLE | PC98_TATTR_REVERSE;
+
+    pc98_render(m);
+
+    u32 *pixels = m->screen->pixels;
+    u32 masked = pixels[0];
+    u32 uncovered = pixels[TEXT_CELL_DOTS];
+    free(m->mem);
+    free(m);
+    SDL_Quit();
+
+    if(!masked && uncovered){
+        return 0;
+    }
+
+    fprintf(stderr, "Reverse-video mask failed: masked=%08x next=%08x\n",
+            masked, uncovered);
+    return 1;
+}
+
 int main(void){
     if(test_full_width()){
         return 1;
@@ -244,6 +283,10 @@ int main(void){
     }
 
     if(test_digital_planes()){
+        return 1;
+    }
+
+    if(test_text_reverse_mask()){
         return 1;
     }
 

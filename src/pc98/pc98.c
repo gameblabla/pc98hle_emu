@@ -442,6 +442,39 @@ static void pc98_egc_shift_output(PC98 *m, u16 out[4], unsigned size, unsigned o
     pc98_egc_shift_output_byte(m,out,odd,0);
 }
 
+/* PC-98 BIOS data area and DIP switch reporting for the GDC dot clock.
+   Bit 2 of 0:054Dh is the current clock, bit 5 the power-on setting; the
+   8255 system port A reports the power-on setting inverted in bit 7. */
+#define PC98_BIOS_DA_GDC_FLAGS 0x054Du
+#define PC98_BIOS_DA_GDC_5MHZ  0x04u
+#define PC98_BIOS_DA_GDC_BOOT5 0x20u
+#define PC98_DIPSW2_BASE       0x63u
+/* Port 6Ah commands 82h/83h and 84h/85h; the GDC runs at 5MHz only with both. */
+#define PC98_GDC_CLOCK_BIT_1   0x01u
+#define PC98_GDC_CLOCK_BIT_2   0x02u
+#define PC98_GDC_CLOCK_BITS_5MHZ (PC98_GDC_CLOCK_BIT_1 | PC98_GDC_CLOCK_BIT_2)
+
+/* Publish the current clock in the BIOS data area.  The guest's own clock
+   bits are left alone: only the power-on entry point below seeds them. */
+static void pc98_publish_gdc_clock(PC98 *m){
+    if(!m->mem) return;
+    u8 flags = m->mem[PC98_BIOS_DA_GDC_FLAGS];
+    flags &= (u8)~(PC98_BIOS_DA_GDC_5MHZ | PC98_BIOS_DA_GDC_BOOT5);
+    if(m->gdc_5mhz) flags |= PC98_BIOS_DA_GDC_5MHZ | PC98_BIOS_DA_GDC_BOOT5;
+    m->mem[PC98_BIOS_DA_GDC_FLAGS] = flags;
+}
+
+/* Re-publish the clock flags after a load wipes the BIOS data area. */
+static void pc98_reapply_gdc_clock(PC98 *m){
+    pc98_publish_gdc_clock(m);
+}
+
+void pc98_set_gdc_clock(PC98 *m, enum PC98GdcClock clock){
+    m->gdc_5mhz = (clock == PC98_GDC_CLOCK_5MHZ);
+    m->gdc_clock_bits = m->gdc_5mhz ? PC98_GDC_CLOCK_BITS_5MHZ : 0u;
+    pc98_publish_gdc_clock(m);
+}
+
 static void pc98_gdc_reset_draw(PC98 *m){
     m->gdc_dc = 0;
     m->gdc_d = 8;
@@ -1073,7 +1106,7 @@ static int ends_with_ci(const char *s, const char *suffix){
     for(size_t i=0;i<b;i++){ char c=s[i], d=suffix[i]; if(c>='A'&&c<='Z') c=(char)(c+32); if(d>='A'&&d<='Z') d=(char)(d+32); if(c!=d) return 0; }
     return 1;
 }
-static void clear_text(PC98*m){ for(int y=0;y<PC98_TEXT_ROWS;y++) for(int x=0;x<PC98_TEXT_COLS;x++){ m->text_ch[y][x]=' '; m->text_attr[y][x]=7; } m->cursor_x=m->cursor_y=0; }
+static void clear_text(PC98*m){ for(int y=0;y<PC98_TEXT_ROWS;y++) for(int x=0;x<PC98_TEXT_COLS;x++){ m->text_ch[y][x]=' '; m->text_attr[y][x]=PC98_TEXT_ATTR_NORMAL; } m->cursor_x=m->cursor_y=0; }
 static void gfx_clear(PC98*m,u8 ci){ memset(m->gfx_planes,0,sizeof(m->gfx_planes)); if(!ci) return; for(int y=0;y<PC98_GFX_H;y++) for(int xb=0;xb<PC98_GFX_W/8;xb++){ int idx=y*(PC98_GFX_W/8)+xb; for(int p=0;p<4;p++) if(ci&(1u<<p)) m->gfx_planes[p][idx]=0xff; } }
 static void gfx_px(PC98*m,int x,int y,u8 ci){ if(x<0||y<0||x>=PC98_GFX_W||y>=PC98_GFX_H)return; int idx=y*(PC98_GFX_W/8)+(x/8); u8 bit=(u8)(1u<<(7-(x&7))); for(int p=0;p<4;p++){ if(ci&(1u<<p)) m->gfx_planes[p][idx]|=bit; else m->gfx_planes[p][idx]&=(u8)~bit; } }
 static void gfx_rect(PC98*m,int x,int y,int w,int h,u8 ci){ for(int yy=0;yy<h;yy++) for(int xx=0;xx<w;xx++) gfx_px(m,x+xx,y+yy,ci); }
@@ -1114,7 +1147,7 @@ static void pc98_clear_text_eol(PC98 *m){
     if(m->cursor_y < 0 || m->cursor_y >= PC98_TEXT_ROWS) return;
     for(int x=m->cursor_x; x<PC98_TEXT_COLS; x++){
         m->text_ch[m->cursor_y][x] = ' ';
-        m->text_attr[m->cursor_y][x] = 7;
+        m->text_attr[m->cursor_y][x] = PC98_TEXT_ATTR_NORMAL;
         if(m->mem){
             u32 a = 0xA0000u + (u32)(m->cursor_y * PC98_TEXT_COLS + x) * 2u;
             m->mem[a] = 0; m->mem[a+1] = 0;
@@ -1142,7 +1175,7 @@ static void pc98_csi_final(PC98 *m, unsigned char final){
             if(final == 'h'){
                 int y = PC98_TEXT_ROWS - 1;
                 memset(m->text_ch[y], ' ', PC98_TEXT_COLS);
-                memset(m->text_attr[y], 7, PC98_TEXT_COLS);
+                memset(m->text_attr[y], PC98_TEXT_ATTR_NORMAL, PC98_TEXT_COLS);
             }
             return;
         }
@@ -1190,6 +1223,8 @@ int pc98_init(PC98 *m, int scale){
     m->grcg_tile_counter = 0;
     pc98_egc_reset(m);
     pc98_gdc_init(m);
+    pc98_text_reset(&m->text);
+    pc98_set_gdc_clock(m, PC98_GDC_CLOCK_2_5MHZ);
     m->d6_seg = 0x9A00;
     clear_text(m);
     for(int i=0;i<256;i++){ m->int_vec_seg[i]=0xF000; m->int_vec_off[i]=0x0100; }
@@ -1294,7 +1329,8 @@ int pc98_load_mz_exe(PC98 *m, const char *path){
     u32 image_size=file_size-header_size;
     memset(m->mem,0,PC98_MEM_SIZE);
     install_default_interrupt_stubs(m);
-    pc98_egc_reset(m); pc98_gdc_init(m);
+    pc98_egc_reset(m); pc98_gdc_init(m); pc98_text_reset(&m->text);
+    pc98_reapply_gdc_clock(m);
     set_asset_dir(m,path);
     pc98_mount_host_dir_for_program(m,path);
     m->psp_seg=0x0050; m->load_seg=(u16)(m->psp_seg+0x10);
@@ -1357,7 +1393,7 @@ void pc98_text_putc(PC98 *m, unsigned char ch){
     if(ch=='\n'){ m->cursor_y++; m->cursor_x=0; }
     else if(ch=='\b'){ if(m->cursor_x>0) m->cursor_x--; }
     else if(ch == '\f'){ pc98_clear_text_layer(m); }
-    else { if(m->cursor_x>=PC98_TEXT_COLS){m->cursor_x=0;m->cursor_y++;} if(m->cursor_y<PC98_TEXT_ROWS){m->text_ch[m->cursor_y][m->cursor_x]=ch?ch:' ';m->text_attr[m->cursor_y][m->cursor_x]=7; if(m->mem){ u32 a=0xA0000u + (u32)(m->cursor_y * PC98_TEXT_COLS + m->cursor_x) * 2u; m->mem[a]=ch?ch:' '; m->mem[a+1]=0; u32 aa=0xA2000u + (u32)(m->cursor_y * PC98_TEXT_COLS + m->cursor_x) * 2u; m->mem[aa]=7; m->mem[aa+1]=0; }} m->cursor_x++; }
+    else { if(m->cursor_x>=PC98_TEXT_COLS){m->cursor_x=0;m->cursor_y++;} if(m->cursor_y<PC98_TEXT_ROWS){m->text_ch[m->cursor_y][m->cursor_x]=ch?ch:0x20;m->text_attr[m->cursor_y][m->cursor_x]=PC98_TEXT_ATTR_NORMAL; if(m->mem){ u32 a=0xA0000u + (u32)(m->cursor_y * PC98_TEXT_COLS + m->cursor_x) * 2u; m->mem[a]=ch?ch:' '; m->mem[a+1]=0; u32 aa=0xA2000u + (u32)(m->cursor_y * PC98_TEXT_COLS + m->cursor_x) * 2u; m->mem[aa]=PC98_TEXT_ATTR_NORMAL; m->mem[aa+1]=0; }} m->cursor_x++; }
     if(m->cursor_y>=PC98_TEXT_ROWS){ memmove(m->text_ch[0],m->text_ch[1],(PC98_TEXT_ROWS-1)*PC98_TEXT_COLS); memset(m->text_ch[PC98_TEXT_ROWS-1],' ',PC98_TEXT_COLS); if(m->mem){ memmove(m->mem+0xA0000, m->mem+0xA0000 + PC98_TEXT_COLS*2, (PC98_TEXT_ROWS-1)*PC98_TEXT_COLS*2); memset(m->mem+0xA0000 + (PC98_TEXT_ROWS-1)*PC98_TEXT_COLS*2, 0, PC98_TEXT_COLS*2); memmove(m->mem+0xA2000, m->mem+0xA2000 + PC98_TEXT_COLS*2, (PC98_TEXT_ROWS-1)*PC98_TEXT_COLS*2); memset(m->mem+0xA2000 + (PC98_TEXT_ROWS-1)*PC98_TEXT_COLS*2, 0, PC98_TEXT_COLS*2); } m->cursor_y=PC98_TEXT_ROWS-1; }
 }
 
@@ -2045,7 +2081,9 @@ u32 pc98_port_read(u16 port, u32 size){
     }
     case 0x7C: return m->grcg_mode;
     case 0x7E: return m->grcg_tiles[(m->grcg_tile_counter - 1) & 3][0];
-    case 0x31: return 0;
+    /* 8255 system port A: DIP switch bank 2.  Bit 7 clear reports a GDC
+       started at 5MHz; VG2 reads it to choose its GDC pitch programming. */
+    case 0x31: return m->gdc_5mhz ? PC98_DIPSW2_BASE : (PC98_DIPSW2_BASE | 0x80u);
     /* YM2608/OPNA status and data ports.  Bit 7 of the status port is the
        busy flag; an idle device must return it clear.  VG2's VSync handler
        polls this before updating music, so returning the generic 0xff value
@@ -2126,6 +2164,9 @@ void pc98_port_write(u16 port, u32 value, u32 size){
         if(mode_bit == PC98_GDC_MODE1_GRAPHICS){
             m->show_graphics = (m->gdc_mode1 & mode_bit) != 0;
         }
+        /* 00h/01h redefine attribute bit 4; 04h/05h select 40-column text. */
+        if(mode_bit == 0x01u) m->text.attr4_graphic = (v & 1u) != 0;
+        if(mode_bit == 0x04u) m->text.col40 = (v & 1u) != 0;
         return;
     case 0x6A:
         /* PC-98 GDC mode command port.  00/01 switch 16-colour analog mode.
@@ -2140,6 +2181,14 @@ void pc98_port_write(u16 port, u32 value, u32 size){
         else if(v == 0x07){ m->egc_gate = 1; }
         else if(v == 0x20){ m->analog_16 = 0; }
         else if(v == 0x21){ m->analog_16 = 1; }
+        /* GDC clock select.  Both clock bits must be set for 5MHz. */
+        else if((v & 0xFEu) == 0x82u || (v & 0xFEu) == 0x84u){
+            u8 bit = (u8)(((v & 0xFEu) == 0x82u) ? PC98_GDC_CLOCK_BIT_1
+                                                 : PC98_GDC_CLOCK_BIT_2);
+            if(v & 1u) m->gdc_clock_bits |= bit; else m->gdc_clock_bits &= (u8)~bit;
+            m->gdc_5mhz = (m->gdc_clock_bits == PC98_GDC_CLOCK_BITS_5MHZ);
+            pc98_publish_gdc_clock(m);
+        }
         return;
     case 0xA4:
         pc98_scanout_render_to_current(m);
@@ -2189,8 +2238,15 @@ void pc98_port_write(u16 port, u32 value, u32 size){
            host frame.  VG2's handler re-arms here after acknowledging the PIC. */
         m->gdc_crtv_irq_armed = 1;
         return;
-    case 0x62: /* text GDC command FIFO; text drawing is not G-RAM. */
-    case 0x60: /* text GDC parameter FIFO */
+    case 0x60: /* master (text) GDC parameter FIFO */
+        pc98_text_write_param(&m->text, v);
+        return;
+    case 0x62: /* master (text) GDC command FIFO */
+        pc98_text_write_cmd(&m->text, v);
+        return;
+    case 0x70: case 0x72: case 0x74:
+    case 0x76: case 0x78: case 0x7A: /* text CRTC row/scroll registers */
+        pc98_text_write_crtc(&m->text, port, v);
         return;
     default:
         return;
@@ -2321,6 +2377,7 @@ static u64 pc98_vsync_start_cycle(const PC98 *m){
 void pc98_run_frame(PC98 *m, unsigned insn_budget){
     m->gdc_frame_start_cycle = m->cpu.cycle_count;
     m->gdc_frame_cycles = insn_budget ? insn_budget : 20000u;
+    pc98_text_next_frame(&m->text);
     if(m->djgpp_mode){
         /* Flat protected-mode program: no PC-98 CRTV IRQ or planar scanout.
            The port-A0h VSYNC bit is driven from the raster timing above so the
@@ -2486,9 +2543,11 @@ int pc98_load_program_bytes(PC98*m,const char*name,const u8*buf,u32 len){
     memset(m->int_vec_off,0,sizeof(m->int_vec_off));
     memset(m->int_vec_seg,0,sizeof(m->int_vec_seg));
     install_default_interrupt_stubs(m);
+    pc98_reapply_gdc_clock(m);
     if(!preserve_video_hardware){
         pc98_egc_reset(m);
         pc98_gdc_init(m);
+        pc98_text_reset(&m->text);
     } else {
         fprintf(stderr,"DOS EXEC preserved GDC/EGC/page hardware for %s\n",name);
     }

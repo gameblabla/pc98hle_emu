@@ -7,52 +7,6 @@ enum GraphicsColorMode {
     GRAPHICS_ANALOG,
 };
 
-static const char *glyph5x7(unsigned ch){
-    switch(ch){
-    case 'A': return "01110""10001""10001""11111""10001""10001""10001";
-    case 'B': return "11110""10001""10001""11110""10001""10001""11110";
-    case 'C': return "01111""10000""10000""10000""10000""10000""01111";
-    case 'D': return "11110""10001""10001""10001""10001""10001""11110";
-    case 'E': return "11111""10000""10000""11110""10000""10000""11111";
-    case 'F': return "11111""10000""10000""11110""10000""10000""10000";
-    case 'G': return "01111""10000""10000""10011""10001""10001""01111";
-    case 'H': return "10001""10001""10001""11111""10001""10001""10001";
-    case 'I': return "11111""00100""00100""00100""00100""00100""11111";
-    case 'J': return "00111""00010""00010""00010""00010""10010""01100";
-    case 'K': return "10001""10010""10100""11000""10100""10010""10001";
-    case 'L': return "10000""10000""10000""10000""10000""10000""11111";
-    case 'M': return "10001""11011""10101""10101""10001""10001""10001";
-    case 'N': return "10001""11001""10101""10011""10001""10001""10001";
-    case 'O': return "01110""10001""10001""10001""10001""10001""01110";
-    case 'P': return "11110""10001""10001""11110""10000""10000""10000";
-    case 'Q': return "01110""10001""10001""10001""10101""10010""01101";
-    case 'R': return "11110""10001""10001""11110""10100""10010""10001";
-    case 'S': return "01111""10000""10000""01110""00001""00001""11110";
-    case 'T': return "11111""00100""00100""00100""00100""00100""00100";
-    case 'U': return "10001""10001""10001""10001""10001""10001""01110";
-    case 'V': return "10001""10001""10001""10001""10001""01010""00100";
-    case 'W': return "10001""10001""10001""10101""10101""10101""01010";
-    case 'X': return "10001""10001""01010""00100""01010""10001""10001";
-    case 'Y': return "10001""10001""01010""00100""00100""00100""00100";
-    case 'Z': return "11111""00001""00010""00100""01000""10000""11111";
-    case '0': return "01110""10001""10011""10101""11001""10001""01110";
-    case '1': return "00100""01100""00100""00100""00100""00100""01110";
-    case '2': return "01110""10001""00001""00010""00100""01000""11111";
-    case '3': return "11110""00001""00001""01110""00001""00001""11110";
-    case '4': return "00010""00110""01010""10010""11111""00010""00010";
-    case '5': return "11111""10000""10000""11110""00001""00001""11110";
-    case '6': return "01110""10000""10000""11110""10001""10001""01110";
-    case '7': return "11111""00001""00010""00100""01000""01000""01000";
-    case '8': return "01110""10001""10001""01110""10001""10001""01110";
-    case '9': return "01110""10001""10001""01111""00001""00001""01110";
-    case '-': return "00000""00000""00000""11111""00000""00000""00000";
-    case ':': return "00000""00100""00100""00000""00100""00100""00000";
-    case '.': return "00000""00000""00000""00000""00000""01100""01100";
-    case '/': return "00001""00010""00010""00100""01000""01000""10000";
-    default: return "00000""00000""00000""00000""00000""00000""00000";
-    }
-}
-
 static u32 rgb32(SDL_Surface *s, u8 r4,u8 g4,u8 b4){ return SDL_MapRGB(s->format,(r4<<4)|r4,(g4<<4)|g4,(b4<<4)|b4); }
 static void putpx(PC98 *m,int x,int y,u32 c){ if(x<0||y<0||x>=PC98_GFX_W*m->scale||y>=PC98_GFX_H*m->scale)return; ((u32*)m->screen->pixels)[y*(m->screen->pitch/4)+x]=c; }
 static void rect(PC98*m,int x,int y,int w,int h,u32 c){ for(int yy=0;yy<h;yy++) for(int xx=0;xx<w;xx++) putpx(m,x+xx,y+yy,c); }
@@ -66,25 +20,6 @@ static void render_graphics_line_state(PC98 *m, int y, u32 *dst,
                                        u8 page_no,
                                        u8 vram[2][4][PC98_GFX_PLANE_STRIDE],
                                        u8 pal[16][3]);
-
-static void render_graphics(PC98*m){
-    u32 row[PC98_GFX_W];
-    for(int y=0;y<PC98_GFX_H;y++){
-        render_graphics_line_state(m, y, row, m->gdc_display_param_ram,
-                                   m->gdc_display_pitch,
-                                   m->gdc_display_active_words,
-                                   m->gdc_display_active_lines,
-                                   m->gdc_display_row_height,
-                                   m->display_analog_16 ? GRAPHICS_ANALOG
-                                                        : GRAPHICS_DIGITAL,
-                                   m->display_page_latched,
-                                   m->gfx_display_vram,
-                                   m->display_palette);
-        for(int x=0;x<PC98_GFX_W;x++){
-            rect(m,x*m->scale,y*m->scale,m->scale,m->scale,row[x]);
-        }
-    }
-}
 
 static unsigned graphics_partition_start_from(const u8 pram[16], unsigned part){
     unsigned base = (part & 3u) * 4u;
@@ -249,26 +184,44 @@ void pc98_scanout_finish_frame(PC98 *m){
     m->scanout_valid = 1;
 }
 
-static void render_text(PC98*m){
-    if(!m->text_layer_visible) return;
-    u32 fg=rgb32(m->screen,15,15,15), shadow=rgb32(m->screen,0,0,0), cur=rgb32(m->screen,15,15,0);
-    int rows = m->system_line_visible ? PC98_TEXT_ROWS : (PC98_TEXT_ROWS - 1);
-    for(int y=0;y<rows;y++) for(int x=0;x<PC98_TEXT_COLS;x++){
-        u32 cell = 0xA0000u + (u32)(y * PC98_TEXT_COLS + x) * 2u;
-        unsigned ch = m->mem ? m->mem[cell] : m->text_ch[y][x];
-        if(ch == 0) ch = ' ';
-        if(ch>='a'&&ch<='z') ch-=32; const char *g=glyph5x7(ch);
-        for(int row=0;row<7;row++) for(int col=0;col<5;col++) if(g[row*5+col]=='1'){
-            int px=x*8+col+1, py=y*16+row*2+1; rect(m,(px+1)*m->scale,(py+1)*m->scale,m->scale,2*m->scale,shadow); rect(m,px*m->scale,py*m->scale,m->scale,2*m->scale,fg);
-        }
+/* The eight PC-98 digital text colours are GRB coded in the attribute byte. */
+static void text_palette(PC98 *m, u32 out[PC98_TEXT_COLORS]){
+    for(unsigned i=0;i<PC98_TEXT_COLORS;i++){
+        out[i] = rgb32(m->screen, (i & 2u) ? 15u : 0u, (i & 4u) ? 15u : 0u,
+                       (i & 1u) ? 15u : 0u);
     }
-    /* The text cursor belongs to the text display.  VG2 leaves the text
-       layer state mostly idle while the graphics GDC is presenting the intro
-       images; drawing our synthetic cursor over graphics produces the stray
-       yellow dash visible on title/text cards. */
-    if(!m->show_graphics && m->cursor_visible && m->cursor_y >= 0 && m->cursor_y < rows)
-        rect(m,m->cursor_x*8*m->scale,(m->cursor_y*16+14)*m->scale,8*m->scale,2*m->scale,cur);
 }
+
+/* Compose one display line: the graphics planes first, then the character
+   layer on top.  The text layer writes every set glyph pixel, so a
+   reverse-video cell in colour 0 paints black and masks the graphics
+   underneath - the effect VG2 relies on to window its intro CGs. */
+static void render_compose_line(PC98 *m, unsigned y, u32 *row,
+                                const u32 text_pal[PC98_TEXT_COLORS]){
+    if(!m->show_graphics){
+        memset(row, 0, sizeof(u32) * PC98_GFX_W);
+    } else if(m->scanout_valid){
+        memcpy(row, m->scanout_rgb[y], sizeof(u32) * PC98_GFX_W);
+    } else {
+        render_graphics_line_state(m, (int)y, row, m->gdc_display_param_ram,
+                                   m->gdc_display_pitch,
+                                   m->gdc_display_active_words,
+                                   m->gdc_display_active_lines,
+                                   m->gdc_display_row_height,
+                                   m->display_analog_16 ? GRAPHICS_ANALOG
+                                                        : GRAPHICS_DIGITAL,
+                                   m->display_page_latched,
+                                   m->gfx_display_vram,
+                                   m->display_palette);
+    }
+
+    unsigned text_rows = m->system_line_visible ? PC98_GFX_H
+                                                : PC98_GFX_H - PC98_TEXT_ROW_HEIGHT;
+    if(!m->text_layer_visible || !m->mem || y >= text_rows) return;
+    pc98_text_draw_line(&m->text, m->mem + PC98_TEXT_VRAM_CODE,
+                        m->mem + PC98_TEXT_VRAM_ATTR, y, row, PC98_GFX_W, text_pal);
+}
+
 /* PC-9821 PEGC 256-colour packed-pixel path is active once the DJGPP client
    has switched to 256-colour analog mode and enabled the linear framebuffer. */
 int pc98_pegc_active(PC98*m){
@@ -295,19 +248,16 @@ void pc98_render_pegc(PC98*m){
 
 void pc98_render(PC98*m){
     if(pc98_pegc_active(m)){ pc98_render_pegc(m); return; }
+    u32 text_pal[PC98_TEXT_COLORS];
+    u32 row[PC98_GFX_W];
+    text_palette(m, text_pal);
     SDL_LockSurface(m->screen);
-    memset(m->screen->pixels,0,m->screen->h*m->screen->pitch);
-    if(m->show_graphics){
-        if(m->scanout_valid){
-            for(int y=0;y<PC98_GFX_H;y++){
-                for(int x=0;x<PC98_GFX_W;x++){
-                    u32 c=m->scanout_rgb[y][x];
-                    rect(m,x*m->scale,y*m->scale,m->scale,m->scale,c);
-                }
-            }
-        } else render_graphics(m);
+    for(unsigned y=0; y<PC98_GFX_H; y++){
+        render_compose_line(m, y, row, text_pal);
+        for(unsigned x=0; x<PC98_GFX_W; x++){
+            rect(m,(int)x*m->scale,(int)y*m->scale,m->scale,m->scale,row[x]);
+        }
     }
-    render_text(m);
     SDL_UnlockSurface(m->screen);
     SDL_Flip(m->screen);
 }

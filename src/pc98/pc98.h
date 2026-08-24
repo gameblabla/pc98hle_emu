@@ -4,6 +4,7 @@
 #include "cpu/i386.h"
 #include <SDL/SDL.h>
 #include "pc98/hdi.h"
+#include "pc98/text.h"
 
 /* 32 MiB flat address space.  The original PC-98 real-mode games only touch
    the low 1 MiB, but DJGPP/go32 protected-mode programs (e.g. the PC-9821
@@ -15,6 +16,7 @@
 #define PEGC_LFB_SIZE   0x00080000u
 #define PC98_TEXT_COLS 80
 #define PC98_TEXT_ROWS 25
+#define PC98_TEXT_ROW_HEIGHT 16
 #define PC98_GFX_W 640
 #define PC98_GFX_H 400
 #define PC98_GFX_PLANE_BYTES ((PC98_GFX_W/8) * PC98_GFX_H)
@@ -124,6 +126,15 @@ typedef struct {
     int find_index;
     u16 int_vec_off[256];
 
+    /* PC-98 text (character) layer and its master GDC. */
+    PC98Text text;
+
+    /* uPD7220 dot clock.  The DIP switch reported through port 31h decides
+       how the guest programs the graphics GDC: at 2.5MHz one pitch unit is
+       two VRAM bytes, at 5MHz it is one. */
+    u8 gdc_5mhz;
+    u8 gdc_clock_bits;     /* port 6Ah commands 82h/83h and 84h/85h */
+
     /* Minimal uPD7220/GDC graphics-state subset for the PC-98 graphics GDC. */
     u8 gdc_cmd;
     u8 gdc_mode1;
@@ -201,7 +212,13 @@ typedef struct {
     u32 djgpp_brk;                /* current program break (sbrk) */
 } PC98;
 
+enum PC98GdcClock {
+    PC98_GDC_CLOCK_2_5MHZ,
+    PC98_GDC_CLOCK_5MHZ,
+};
+
 int pc98_init(PC98 *m, int scale);
+void pc98_set_gdc_clock(PC98 *m, enum PC98GdcClock clock);
 void pc98_destroy(PC98 *m);
 int pc98_mount_hdi(PC98 *m, const char *path);
 int pc98_boot_hdi(PC98 *m);

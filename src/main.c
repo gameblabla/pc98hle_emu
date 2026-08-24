@@ -153,10 +153,20 @@ static int has_ext_ci(const char *p, const char *ext){
 int main(int argc, char **argv){
     const char *dump = NULL, *guest = NULL, *hdi = NULL;
     unsigned frames = 0, max_frames = 0xffffffff;
+    /* PC-98 machines boot the GDC at either dot clock; the DIP switch tells
+       the guest which one, and titles program their display pitch from it.
+       Variable Geo 2 expects the 2.5MHz default. */
+    enum PC98GdcClock gdc_clock = PC98_GDC_CLOCK_2_5MHZ;
     for(int i=1;i<argc;i++){
         if(strcmp(argv[i],"--dump-bmp")==0 && i+1<argc) dump = argv[++i];
         else if(strcmp(argv[i],"--hdi")==0 && i+1<argc) hdi = argv[++i];
         else if(strcmp(argv[i],"--frames")==0 && i+1<argc) max_frames = (unsigned)strtoul(argv[++i],0,0);
+        else if(strcmp(argv[i],"--gdc-clock")==0 && i+1<argc){
+            const char *v = argv[++i];
+            if(strcmp(v,"5")==0 || strcmp(v,"5.0")==0) gdc_clock = PC98_GDC_CLOCK_5MHZ;
+            else if(strcmp(v,"2.5")==0) gdc_clock = PC98_GDC_CLOCK_2_5MHZ;
+            else { fprintf(stderr,"--gdc-clock expects 2.5 or 5\n"); return 1; }
+        }
         else if(!guest) guest = argv[i];
         else fprintf(stderr,"ignoring extra argument: %s\n", argv[i]);
     }
@@ -166,6 +176,7 @@ int main(int argc, char **argv){
     }
 
     PC98 m; if(!pc98_init(&m,1)) return 1; SDL_EnableUNICODE(1);
+    pc98_set_gdc_clock(&m, gdc_clock);
     if(hdi){
         if(!pc98_mount_hdi(&m,hdi)){ fprintf(stderr,"could not mount HDI %s\n",hdi); return 1; }
         if(!pc98_boot_hdi(&m)){ fprintf(stderr,"could not boot HDI game executable\n"); return 1; }
