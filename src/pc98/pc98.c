@@ -1214,6 +1214,9 @@ int pc98_init(PC98 *m, int scale){
     memcpy(m->palette, default_pal, sizeof(default_pal));
     memcpy(m->display_palette, default_pal, sizeof(default_pal));
     pc98_opna_reset(&m->opna);
+    /* Configure VG2 for FM rather than the MIDI bank its bundled save asks
+       for; --sound-mode overrides this. */
+    m->sound_mode = PC98_SOUND_MODE_FM;
     m->cpu_hz = 16000000.0;
     m->cursor_visible = 1;
     m->system_line_visible = 1;
@@ -1768,6 +1771,46 @@ static void dj_dpmi(PC98 *m, CPUState *cpu){
     }
 }
 
+/* ---- VG2's sound source ----------------------------------------------
+   VG_MENU.EXE loads a:savedata.dat into a 32-byte buffer and takes the word
+   at offset 10 as the sound source, switching on it to pick the song bank's
+   extension: 0 and 1 give the GS banks (.HGS/.HG2), 2 CD audio, 3 the FM
+   bank (.HFM), 4 FM with the 86 board's PCM (.HF2), and 5 plays nothing.
+   The save shipped on this image says 1, so the game hands FMP3 a MIDI song
+   it can only play through MIMIC and a MIDI board; here the board stays
+   silent and the opening's music-synchronised waits fall back on FMP3's idle
+   clock.  Rewriting the field as the file is read selects FM instead,
+   without touching the image. */
+
+static int path_is(const char *path, const char *name){
+    const char *base = strrchr(path,'\\');
+    base = base ? base + 1 : path;
+    for(;;){
+        int a = (unsigned char)*base++, b = (unsigned char)*name++;
+        if(a >= 'a' && a <= 'z') a -= 32;
+        if(b >= 'a' && b <= 'z') b -= 32;
+        if(a != b) return 0;
+        if(!a) return 1;
+    }
+}
+
+#define VG2_SAVE_SOUND_MODE_OFFSET 10u
+
+static void pc98_apply_sound_mode(PC98 *m, const HDIFile *f, u32 pos, u8 *dst, u32 len){
+    if(m->sound_mode < 0) return;
+    if(!path_is(f->path,"SAVEDATA.DAT")) return;
+    u16 mode = (u16)m->sound_mode;
+    for(unsigned i=0;i<2;i++){
+        u32 off = VG2_SAVE_SOUND_MODE_OFFSET + i;
+        if(off < pos || off - pos >= len) continue;
+        dst[off - pos] = (u8)(mode >> (8u*i));
+    }
+}
+
+void pc98_set_sound_mode(PC98 *m, int mode){
+    m->sound_mode = mode;
+}
+
 BOOL djgpp_pm_interrupt(PC98 *m, CPUState *cpu, u8 vector){
     if(getenv("PC98_TRACE_INTS")) fprintf(stderr,"PMINT %02X eax=%08X ebx=%08X ecx=%08X edx=%08X eip=%08X\n",vector,cpu->regs.eax,cpu->regs.ebx,cpu->regs.ecx,cpu->regs.edx,cpu->regs.eip);
     switch(vector){
@@ -1850,7 +1893,7 @@ BOOL pc98_interrupt(CPUState *cpu, u8 vector){
         case 0x47: { u32 dst=phys(get_ds(cpu),(u16)cpu->regs.esi); const char *c=m->cwd[0]?m->cwd:"VG2"; strncpy((char*)m->mem+dst,c,63); m->mem[dst+63]=0; set_cf(cpu,0); return TRUE; }
         case 0x3d: { char p[HDI_MAX_PATH]; dos_path_from_guest(m,p,sizeof(p),get_ds(cpu),get_dx(cpu)); HDIFile*f=m->hdi_mounted?hdi_find(&m->hdi,p):NULL; int h=f?alloc_handle(m,f):-1; if(h<0){set_ax(cpu,2);set_cf(cpu,1);} else {set_ax(cpu,(u16)h);set_cf(cpu,0); fprintf(stderr,"DOS open %s -> %d\n",p,h);} return TRUE; }
         case 0x3e: { int h=get_bx(cpu); if(h>=5&&h<16)m->dos_handles[h].used=0; set_cf(cpu,0); return TRUE; }
-        case 0x3f: { int h=get_bx(cpu); u16 cnt=get_cx(cpu); u32 dst=phys(get_ds(cpu),get_dx(cpu)); if(h>=0&&h<16&&m->dos_handles[h].used){ HDIFile*f=m->dos_handles[h].file; u32 rem=f->size-m->dos_handles[h].pos; if(cnt>rem)cnt=(u16)rem; if(dst+cnt>PC98_MEM_SIZE) cnt=(u16)(PC98_MEM_SIZE-dst); int got=hdi_read_file(&m->hdi,f,m->dos_handles[h].pos,m->mem+dst,cnt); if(got<0){set_ax(cpu,5);set_cf(cpu,1);} else {m->dos_handles[h].pos+=(u32)got; set_ax(cpu,(u16)got); set_cf(cpu,0);} } else {set_ax(cpu,6);set_cf(cpu,1);} return TRUE; }
+        case 0x3f: { int h=get_bx(cpu); u16 cnt=get_cx(cpu); u32 dst=phys(get_ds(cpu),get_dx(cpu)); if(h>=0&&h<16&&m->dos_handles[h].used){ HDIFile*f=m->dos_handles[h].file; u32 rem=f->size-m->dos_handles[h].pos; if(cnt>rem)cnt=(u16)rem; if(dst+cnt>PC98_MEM_SIZE) cnt=(u16)(PC98_MEM_SIZE-dst); int got=hdi_read_file(&m->hdi,f,m->dos_handles[h].pos,m->mem+dst,cnt); if(got<0){set_ax(cpu,5);set_cf(cpu,1);} else {pc98_apply_sound_mode(m,f,m->dos_handles[h].pos,m->mem+dst,(u32)got); m->dos_handles[h].pos+=(u32)got; set_ax(cpu,(u16)got); set_cf(cpu,0);} } else {set_ax(cpu,6);set_cf(cpu,1);} return TRUE; }
         case 0x48: { /* DOS allocate memory block (paragraphs in BX). */
             u16 paras=get_bx(cpu), seg=0, maxp=0;
             int ok=pc98_dos_mem_alloc(m, paras, &seg, &maxp);
@@ -1935,7 +1978,9 @@ BOOL pc98_interrupt(CPUState *cpu, u8 vector){
             if(dst+n > PC98_MEM_SIZE) n = PC98_MEM_SIZE-dst;
             int got=hdi_read_file(&m->hdi,f,0,m->mem+dst,n);
             if(got<0){ set_ax(cpu,5); set_cf(cpu,1); return TRUE; }
-            n=(u32)got; set_ax(cpu,(u16)n); cpu->regs.edx=(cpu->regs.edx&0xffff0000u)|(n>>16); set_cf(cpu,0);
+            n=(u32)got;
+            pc98_apply_sound_mode(m,f,0,m->mem+dst,n);
+            set_ax(cpu,(u16)n); cpu->regs.edx=(cpu->regs.edx&0xffff0000u)|(n>>16); set_cf(cpu,0);
             fprintf(stderr,"INT D3 load %s -> %04X:%04X %u bytes\n",p,cpu->regs.es,(u16)cpu->regs.ebx,n);
             return TRUE;
         }
@@ -2405,7 +2450,10 @@ static int pc98_try_deliver_crtv_irq(PC98 *m){
 
 /* The sound board sits on IRQ 12, slave PIC input 4, vector 14h.  FMP3's song
    clock is one tick per OPNA timer overflow, so this is the interrupt the
-   opening's music-synchronised waits are counted in. */
+   opening's music-synchronised waits are counted in.  The board requests the
+   interrupt once per overflow (fmtimer.c's pic_setirq) and the request stands
+   until the PIC takes it, so acknowledge it here rather than re-deriving it
+   from the status flags. */
 static int pc98_try_deliver_fm_irq(PC98 *m){
     if(!m->sound_enabled) return 0;
     if(!pc98_opna_run_timers(&m->opna, m->cpu.cycle_count)) return 0;
@@ -2415,6 +2463,7 @@ static int pc98_try_deliver_fm_irq(PC98 *m){
     if(!(m->cpu.regs.eflags & 0x200u)) return 0;
     m->pic_irr[1] |= 0x10u;
     if(!pc98_raise_irq_vector(m, 0x14)) return 0;
+    pc98_opna_ack_irq(&m->opna);
     m->pic_irr[1] &= (u8)~0x10u;
     m->pic_isr[1] |= 0x10u;
     /* The slave is cascaded on master IR7; FMP3's handler checks that bit to

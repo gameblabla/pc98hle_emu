@@ -59,6 +59,9 @@ typedef struct {
     double cpu_hz;
     int sound_enabled;
     int fm_irq_in_service;
+    /* Sound source written into VG2's SAVEDATA.DAT as it is read, or -1 to
+       leave the saved setting alone.  See pc98_set_sound_mode(). */
+    int sound_mode;
 
     u16 resident_top;
     int dos_child_active;
@@ -244,6 +247,16 @@ void pc98_destroy(PC98 *m);
 int pc98_mount_hdi(PC98 *m, const char *path);
 int pc98_boot_hdi(PC98 *m);
 int pc98_load_sound_drivers(PC98 *m);
+/* VG2's sound source, as VG_MENU.EXE numbers it: 0 GS, 1 GS+PCM, 2 CD audio,
+   3 FM, 4 FM+PCM, 5 off.  -1 keeps whatever SAVEDATA.DAT holds. */
+#define PC98_SOUND_MODE_SAVED (-1)
+#define PC98_SOUND_MODE_GS     0
+#define PC98_SOUND_MODE_GS_PCM 1
+#define PC98_SOUND_MODE_CD     2
+#define PC98_SOUND_MODE_FM     3
+#define PC98_SOUND_MODE_FM_PCM 4
+#define PC98_SOUND_MODE_OFF    5
+void pc98_set_sound_mode(PC98 *m, int mode);
 void pc98_set_cpu_hz(PC98 *m, double hz);
 void pc98_set_audio_rate(PC98 *m, unsigned rate);
 /* Fill `frames` interleaved stereo samples from the OPNA. */

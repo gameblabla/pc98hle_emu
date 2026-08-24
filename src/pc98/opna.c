@@ -3,9 +3,18 @@
 #include <math.h>
 
 /* ---- timers ---------------------------------------------------------
-   Timer A overflows every 72*(1024-NA) master clocks, timer B every
-   1152*(256-NB).  Register 27h loads and starts them, enables the status
-   flags, and resets them.  The flags are what the FMP3 driver counts. */
+   This follows NP2/DOSBox-X's fmtimer.c, which is the reference the game's
+   pacing is judged against.  Timer A expires 18us*(1024-NA) after it is
+   loaded and timer B 288us*(256-NB); the YM2608 counts both in FM sample
+   periods, fM/(6*24) = 55.47kHz on the -86's 7.987200MHz clock, so one
+   timer-A step is 144 master clocks (18.03us) and a timer-B step sixteen of
+   those.  This file previously used half those periods, which ran FMP3's
+   song clock at twice NP2's rate.
+
+   Register 27h loads, enables and resets the two flags.  An overflow with
+   its enable bit set raises the flag and requests IRQ 12 (fmport_a/_b), and
+   clearing both load bits drops the request again (fmtimer_setreg's
+   pic_resetirq).  The flags are what the FMP3 driver counts. */
 
 #define TIMER_CTRL_LOAD_A   0x01u
 #define TIMER_CTRL_LOAD_B   0x02u
@@ -14,55 +23,71 @@
 #define TIMER_CTRL_RESET_A  0x10u
 #define TIMER_CTRL_RESET_B  0x20u
 
-static u64 opna_timer_a_cycles(const PC98Opna *o){
-    double clocks = 72.0 * (double)(1024u - (o->timer_a_count & 0x3FFu));
-    double cycles = clocks * o->cpu_hz / PC98_OPNA_CLOCK;
+#define OPNA_TIMER_A_US   18.0
+#define OPNA_TIMER_B_US  288.0
+
+static u64 opna_timer_cycles(const PC98Opna *o, double us, unsigned steps){
+    double cycles = us * (double)steps * o->cpu_hz / 1000000.0;
     return cycles < 1.0 ? 1u : (u64)cycles;
+}
+
+static u64 opna_timer_a_cycles(const PC98Opna *o){
+    return opna_timer_cycles(o, OPNA_TIMER_A_US, 1024u - (o->timer_a_count & 0x3FFu));
 }
 
 static u64 opna_timer_b_cycles(const PC98Opna *o){
-    double clocks = 1152.0 * (double)(256u - o->timer_b_count);
-    double cycles = clocks * o->cpu_hz / PC98_OPNA_CLOCK;
-    return cycles < 1.0 ? 1u : (u64)cycles;
+    return opna_timer_cycles(o, OPNA_TIMER_B_US, 256u - o->timer_b_count);
 }
 
 int pc98_opna_irq_asserted(const PC98Opna *o){
-    return (o->status & 0x03u) != 0;
+    return o->irq_line != 0;
+}
+
+void pc98_opna_ack_irq(PC98Opna *o){
+    o->irq_line = 0;
 }
 
 int pc98_opna_run_timers(PC98Opna *o, u64 cycle){
+    /* fmport_a/fmport_b: raise the flag only if its enable bit is set, and
+       re-arm from the overflow rather than from the moment we noticed it. */
     if(o->timer_a_running){
         while(cycle >= o->timer_a_next){
             o->timer_a_next += opna_timer_a_cycles(o);
-            if(o->timer_ctrl & TIMER_CTRL_ENABLE_A) o->status |= 0x01u;
+            if(o->timer_ctrl & TIMER_CTRL_ENABLE_A){ o->status |= 0x01u; o->irq_line = 1; }
         }
     }
     if(o->timer_b_running){
         while(cycle >= o->timer_b_next){
             o->timer_b_next += opna_timer_b_cycles(o);
-            if(o->timer_ctrl & TIMER_CTRL_ENABLE_B) o->status |= 0x02u;
+            if(o->timer_ctrl & TIMER_CTRL_ENABLE_B){ o->status |= 0x02u; o->irq_line = 1; }
         }
     }
-    return pc98_opna_irq_asserted(o);
+    return o->irq_line != 0;
 }
 
 static void opna_write_timer_ctrl(PC98Opna *o, u8 value, u64 cycle){
-    u8 prev = o->timer_ctrl;
     o->timer_ctrl = value;
-    if(value & TIMER_CTRL_RESET_A) o->status &= (u8)~0x01u;
-    if(value & TIMER_CTRL_RESET_B) o->status &= (u8)~0x02u;
-    if((value & TIMER_CTRL_LOAD_A) && !(prev & TIMER_CTRL_LOAD_A)){
-        o->timer_a_running = 1;
-        o->timer_a_next = cycle + opna_timer_a_cycles(o);
-    } else if(!(value & TIMER_CTRL_LOAD_A)){
+    o->status &= (u8)~((value & (TIMER_CTRL_RESET_A|TIMER_CTRL_RESET_B)) >> 4);
+    /* A load bit that is already running is left alone: the driver rewrites
+       27h on every tick to clear the flag, and restarting the count there
+       would stretch every period by the interrupt latency. */
+    if(value & TIMER_CTRL_LOAD_A){
+        if(!o->timer_a_running){
+            o->timer_a_running = 1;
+            o->timer_a_next = cycle + opna_timer_a_cycles(o);
+        }
+    } else {
         o->timer_a_running = 0;
     }
-    if((value & TIMER_CTRL_LOAD_B) && !(prev & TIMER_CTRL_LOAD_B)){
-        o->timer_b_running = 1;
-        o->timer_b_next = cycle + opna_timer_b_cycles(o);
-    } else if(!(value & TIMER_CTRL_LOAD_B)){
+    if(value & TIMER_CTRL_LOAD_B){
+        if(!o->timer_b_running){
+            o->timer_b_running = 1;
+            o->timer_b_next = cycle + opna_timer_b_cycles(o);
+        }
+    } else {
         o->timer_b_running = 0;
     }
+    if(!(value & (TIMER_CTRL_LOAD_A|TIMER_CTRL_LOAD_B))) o->irq_line = 0;
 }
 
 /* ---- FM operator tables ---------------------------------------------
@@ -257,6 +282,13 @@ void pc98_opna_write(PC98Opna *o, unsigned part, int is_data, u8 value, u64 cycl
         }
     }
 
+    /* Bank 1 register 10h is the ADPCM flag control; the -86 reports the
+       surviving flags back through the 18Ch status (board86.c). */
+    if(part == 1u && a == 0x10u){
+        if(!(value & 0x80u)) o->adpcm_mask = (u8)~(value & 0x1Cu);
+        return;
+    }
+
     /* FM channel registers repeat every three channels per part. */
     unsigned c = a & 3u;
     if(c == 3u) return;
@@ -293,9 +325,11 @@ void pc98_opna_write(PC98Opna *o, unsigned part, int is_data, u8 value, u64 cycl
 u8 pc98_opna_read(PC98Opna *o, unsigned part, int is_data, u64 cycle){
     pc98_opna_run_timers(o, cycle);
     if(!is_data){
-        /* Status: timer flags in bits 0-1, never busy for this model.  Only
-           the first part reports the timers. */
-        return (part & 1u) ? 0x00u : o->status;
+        /* Status: timer flags in bits 0-1, never busy for this model.  188h
+           returns them alone; 18Ch adds the ADPCM flags, as in board86.c's
+           opna_i188/opna_i18c. */
+        if(part & 1u) return (u8)((o->status & 0x03u) | (o->adpcm_mask & 0x08u));
+        return o->status;
     }
     return o->reg[part & 1u][o->addr[part & 1u]];
 }

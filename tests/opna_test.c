@@ -22,21 +22,23 @@ static void test_timers(void){
     /* Pick a CPU clock equal to the OPNA's so a cycle is a master clock. */
     pc98_opna_set_clocks(&o, PC98_OPNA_CLOCK, 44100);
 
-    /* Timer B, NB = 0xC0: 1152 * (256 - 192) = 73728 master clocks. */
+    /* Timer B, NB = 0xC0: 288us * (256 - 192) = 147456 cycles. */
     write_reg(&o, 0, 0x26, 0xC0, 0);
     write_reg(&o, 0, 0x27, 0x0A, 0);      /* load B, enable B */
-    check(pc98_opna_run_timers(&o, 73000) == 0, "timer B fires early");
-    check(pc98_opna_run_timers(&o, 73728) != 0, "timer B did not fire");
-    check((pc98_opna_read(&o, 0, 0, 73728) & 0x02u) != 0, "timer B flag missing");
+    check(pc98_opna_run_timers(&o, 147000) == 0, "timer B fires early");
+    check(pc98_opna_run_timers(&o, 147456) != 0, "timer B did not fire");
+    check((pc98_opna_read(&o, 0, 0, 147456) & 0x02u) != 0, "timer B flag missing");
 
-    /* Register 27h bit 5 resets the flag and drops the interrupt. */
-    write_reg(&o, 0, 0x27, 0x2A, 73728);
-    check(pc98_opna_irq_asserted(&o) == 0, "timer B flag not reset");
+    /* The PIC acknowledgement drops the edge-triggered request. */
+    pc98_opna_ack_irq(&o);
+    check(pc98_opna_irq_asserted(&o) == 0, "timer B IRQ not acknowledged");
+    write_reg(&o, 0, 0x27, 0x2A, 147456);
+    check((pc98_opna_read(&o, 0, 0, 147456) & 0x02u) == 0, "timer B flag not reset");
 
-    /* Timer A, NA = 0: 72 * 1024 = 73728 master clocks. */
+    /* Timer A, NA = 0: 18us * 1024 = 147456 cycles. */
     write_reg(&o, 0, 0x27, 0x05, 100000);  /* load A, enable A */
-    check(pc98_opna_run_timers(&o, 100000 + 73000) == 0, "timer A fires early");
-    check(pc98_opna_run_timers(&o, 100000 + 73728) != 0, "timer A did not fire");
+    check(pc98_opna_run_timers(&o, 100000 + 147000) == 0, "timer A fires early");
+    check(pc98_opna_run_timers(&o, 100000 + 147456) != 0, "timer A did not fire");
 
     /* Clearing the load bit stops the timer. */
     write_reg(&o, 0, 0x27, 0x30, 200000);

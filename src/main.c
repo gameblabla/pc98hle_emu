@@ -101,6 +101,15 @@ static s16 g_audio_ring[AUDIO_RING * 2];
 static volatile unsigned g_audio_write;
 static volatile unsigned g_audio_read;
 
+static int sound_mode(const char *name){
+    static const char *names[] = { "midi", "midi-pcm", "cd", "fm", "fm-pcm", "off" };
+    for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++){
+        if(strcmp(name,names[i])==0) return (int)i;
+    }
+    if(strcmp(name,"saved")==0) return PC98_SOUND_MODE_SAVED;
+    return -2;
+}
+
 static void audio_callback(void *userdata, Uint8 *stream, int len){
     (void)userdata;
     s16 *out = (s16*)stream;
@@ -232,6 +241,7 @@ int main(int argc, char **argv){
     /* 16MHz is the slowest 386 PC-98 that runs VG2's opening without dropping
        VSync frames; beyond it the title is display-locked and plays the same. */
     double cpu_mhz = 16.0;
+    int selected_sound_mode = PC98_SOUND_MODE_FM;
     /* Load VG2's real FMP3/MIMIC/PCM4DRV TSRs instead of stubbing INT D2h.
        The opening's scene timing comes out of FMP3's song clock, so this is
        on by default; --no-fm-driver falls back to the HLE stubs. */
@@ -243,6 +253,13 @@ int main(int argc, char **argv){
         else if(strcmp(argv[i],"--wav")==0 && i+1<argc) wav_path = argv[++i];
         else if(strcmp(argv[i],"--fm-driver")==0) fm_driver = 1;
         else if(strcmp(argv[i],"--no-fm-driver")==0) fm_driver = 0;
+        else if(strcmp(argv[i],"--sound-mode")==0 && i+1<argc){
+            selected_sound_mode = sound_mode(argv[++i]);
+            if(selected_sound_mode < -1){
+                fprintf(stderr,"--sound-mode expects fm, fm-pcm, midi, midi-pcm, cd, off, or saved\n");
+                return 1;
+            }
+        }
         else if(strcmp(argv[i],"--cpu-mhz")==0 && i+1<argc){
             cpu_mhz = strtod(argv[++i],NULL);
             if(!(cpu_mhz > 0.0)){ fprintf(stderr,"--cpu-mhz expects a positive clock in MHz\n"); return 1; }
@@ -264,6 +281,7 @@ int main(int argc, char **argv){
     double cpu_hz = cpu_mhz * 1000000.0;
 
     PC98 m; if(!pc98_init(&m,1)) return 1; SDL_EnableUNICODE(1);
+    pc98_set_sound_mode(&m, selected_sound_mode);
     pc98_set_gdc_clock(&m, gdc_clock);
     pc98_set_cpu_hz(&m, cpu_hz);
     if(hdi){

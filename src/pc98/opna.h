@@ -52,6 +52,8 @@ typedef struct PC98Opna {
     u8  reg[2][256];
     u8  addr[2];
     u8  status;          /* bit 0 timer A, bit 1 timer B */
+    u8  irq_line;        /* IRQ 12 requested and not yet acknowledged */
+    u8  adpcm_mask;      /* bank 1 register 10h, as read back through 18Ch */
     u8  timer_ctrl;      /* register 27h */
     u16 timer_a_count;   /* NA, 10 bits */
     u8  timer_b_count;   /* NB, 8 bits */
@@ -80,9 +82,11 @@ void pc98_opna_reset(PC98Opna *o);
 void pc98_opna_set_clocks(PC98Opna *o, double cpu_hz, unsigned sample_rate);
 void pc98_opna_write(PC98Opna *o, unsigned part, int is_data, u8 value, u64 cycle);
 u8   pc98_opna_read(PC98Opna *o, unsigned part, int is_data, u64 cycle);
-/* Advance the timers to `cycle`; returns non-zero while IRQ 12 is asserted. */
+/* Advance the timers to `cycle`; returns non-zero while IRQ 12 is requested. */
 int  pc98_opna_run_timers(PC98Opna *o, u64 cycle);
 int  pc98_opna_irq_asserted(const PC98Opna *o);
+/* The PIC has taken the request; drop the line until the next overflow. */
+void pc98_opna_ack_irq(PC98Opna *o);
 /* Render interleaved stereo samples. */
 void pc98_opna_render(PC98Opna *o, s16 *out, unsigned frames);
 

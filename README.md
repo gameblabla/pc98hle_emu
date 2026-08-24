@@ -41,6 +41,8 @@ The supplied NP2Kai source was consulted, especially `vram/makegrph.c`; NP2Kai w
   batch file, wants DOS internals this HLE does not provide and is skipped.)  On by default:
   VG2's opening waits on FMP3's song clock, so with the HLE's INT D2h stubs
   instead its scene timing collapses (see below).
+- `--sound-mode fm|fm-pcm|midi|midi-pcm|cd|off|saved`: select VG2's sound
+  bank; defaults to `fm`.  `saved` preserves the image's setting.
 - `--wav <file>`: record the emulated sound board to a WAV file.  Useful in
   `PC98_FAST` batch runs, where no audio device is opened.
 - `--frames <n>`, `--dump-bmp <file>`: batch/validation helpers.
@@ -49,17 +51,15 @@ The supplied NP2Kai source was consulted, especially `vram/makegrph.c`; NP2Kai w
 
 `--fm-driver` runs the game's real driver chain instead of answering INT D2h
 from the HLE.  The emulated board is a PC-9801-86: a YM2608 at 7.987200MHz
-with both timers (`72*(1024-NA)` and `1152*(256-NB)` master clocks), the
+with both timers (`18us*(1024-NA)` and `288us*(256-NB)`), the
 status flags, IRQ 12 through the slave PIC, six FM channels and the three SSG
 tones.  ADPCM, the rhythm samples and MIDI output are not implemented.
 
 This matters beyond audio: VG2's opening is a per-VSync state machine whose
 scene changes wait until FMP3 reports the song has reached a given clock, so
-the driver's timer is what paces the whole sequence.  Which music the driver
-plays depends on the sound board recorded in the game's own `SAVEDATA.DAT`;
-the bundled save selects one of the MIDI modes, so FMP3 keeps time from the
-OPNA timer but emits MIDI rather than FM, and the emulated board stays silent.
-Selecting an FM board in the game's sound options makes it audible.
+the driver's timer is what paces the whole sequence.  By default the HLE
+selects the FM bank while reading `SAVEDATA.DAT`; `--sound-mode saved` keeps
+the image's setting.  MIDI, CD, ADPCM, and rhythm output are not implemented.
 
 ## Binaries
 
