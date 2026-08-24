@@ -342,6 +342,13 @@ int main(int argc, char **argv){
             fprintf(stderr,"SDL_OpenAudio: %s\n", SDL_GetError());
         }
     }
+    /* Pace the loop against the PC-98 vertical rate.  The old fixed
+       SDL_Delay(18) slept a whole frame period on top of however long the
+       frame had just taken to emulate, so the opening ran at whatever
+       1/(emulation + 18ms) came to - about half speed.  Sleep only the time
+       that is actually left before the next retrace is due. */
+    const double frame_ms = 1000.0 / PC98_VSYNC_HZ;
+    double next_frame_at = (double)SDL_GetTicks();
     while(m.running && frames < max_frames){
         pc98_poll_input(&m);
         if(ak && frames >= autokey_frame && (!autokey_end_frame || frames < autokey_end_frame))
@@ -385,7 +392,15 @@ int main(int argc, char **argv){
         if(!snapshot_saved && save_state && *save_state && frames >= save_state_frame){
             snapshot_saved=save_snapshot(&m,save_state);
         }
-        if(!fast) SDL_Delay(PC98_FRAME_MS);
+        if(!fast){
+            next_frame_at += frame_ms;
+            double now = (double)SDL_GetTicks();
+            double left = next_frame_at - now;
+            if(left >= 1.0) SDL_Delay((u32)left);
+            /* If emulation fell more than a few frames behind, drop the debt
+               rather than sprinting to repay it. */
+            else if(left < -4.0 * frame_ms) next_frame_at = now;
+        }
         frames++;
         /* HLT is an interrupt wait state, not process termination.  The next
            enabled CRTV IRQ wakes the CPU in pc98_raise_irq_vector(). */
