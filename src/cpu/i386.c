@@ -1805,6 +1805,14 @@ static void execute_instruction(CPUState* cpu) {
             break;
         }
 
+        case 0xD7: { /* XLAT/XLATB: AL = [seg:(E)BX + AL] */
+            u32 idx = address_size_16 ? ((cpu->regs.ebx + get_al(cpu)) & 0xFFFFu)
+                                      : (cpu->regs.ebx + get_al(cpu));
+            u8 v = read8(cpu, seg_base + idx);
+            cpu->regs.eax = (cpu->regs.eax & 0xFFFFFF00u) | v;
+            break;
+        }
+
         /* NOP */
         case 0x90: break;
         case 0xF5: SET_CF(cpu, !GET_CF(cpu)); break;  /* CMC */
