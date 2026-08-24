@@ -9,6 +9,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* The WIN32_TRACE_* switches below are tested once per emulated instruction.
+   getenv() walks the whole environment on every call, which by itself cost
+   more than decoding the instruction did, so each switch is looked up once
+   and remembered. */
+static BOOL env_switch(const char *name, int *cache) {
+    if (*cache < 0) *cache = getenv(name) != NULL;
+    return *cache ? TRUE : FALSE;
+}
+#define ENV_SWITCH(name) (({ static int env_switch_cache = -1; env_switch((name), &env_switch_cache); }))
+
 /* Internal macros for flag operations */
 #define GET_CF(cpu) (((cpu)->regs.eflags & EFLAGS_CF) != 0)
 #define GET_ZF(cpu) (((cpu)->regs.eflags & EFLAGS_ZF) != 0)
@@ -371,19 +381,22 @@ static inline void set_dl(CPUState* cpu, u8 v) { cpu->regs.edx = (cpu->regs.edx 
  * a tight interpreter for that exact byte sequence, including its stack-frame
  * PUSHA/POPA tricks, arithmetic-model updates, and PEB/import transition. */
 static BOOL try_fast_crinkler20_worship(CPUState* cpu) {
-    if (getenv("WIN32_DISABLE_CRINKLER_HLE")) return FALSE;
     u32 eip = cpu->regs.eip;
     if (eip < 0x0040000cu || eip > 0x00400106u) return FALSE;
+    if (ENV_SWITCH("WIN32_DISABLE_CRINKLER_HLE")) return FALSE;
     if (read32(cpu, 0x0040005cu) != 0xBBED3153u ||
         read32(cpu, 0x00400065u) != 0x400108BEu ||
         read32(cpu, 0x0040008au) != 0xF801AD60u ||
         read32(cpu, 0x004000a5u) != 0xC288AC60u) return FALSE;
 
-    u64 budget = 20000000ull;
-    const char* b = getenv("WIN32_CRINKLER_HLE_BUDGET");
-    if (b && *b) {
-        budget = strtoull(b, NULL, 0);
-        if (budget < 1000ull) budget = 1000ull;
+    static u64 budget = 0;
+    if (!budget) {
+        const char* b = getenv("WIN32_CRINKLER_HLE_BUDGET");
+        budget = 20000000ull;
+        if (b && *b) {
+            budget = strtoull(b, NULL, 0);
+            if (budget < 1000ull) budget = 1000ull;
+        }
     }
 
     for (u64 ops = 0; ops < budget && !cpu->halted; ops++) {
@@ -497,7 +510,7 @@ static BOOL try_fast_crinkler20_worship(CPUState* cpu) {
 
 done:
     cpu->cycle_count++;
-    if (getenv("WIN32_TRACE_CRINKLER_HLE")) {
+    if (ENV_SWITCH("WIN32_TRACE_CRINKLER_HLE")) {
         fprintf(stderr, "CRINKLER_HLE chunk eip=%08X eax=%08X ebx=%08X ecx=%08X edx=%08X esi=%08X edi=%08X esp=%08X flags=%08X\n",
                 cpu->regs.eip, cpu->regs.eax, cpu->regs.ebx, cpu->regs.ecx, cpu->regs.edx, cpu->regs.esi, cpu->regs.edi, cpu->regs.esp, cpu->regs.eflags);
     }
@@ -924,13 +937,13 @@ static void execute_instruction(CPUState* cpu) {
     u32 dbg_eip0 = cpu->regs.eip - 1;
     u8 dbg_opcode = opcode;
     u32 cycle_ecx_before = cpu->regs.ecx;
-    BOOL dbg_range = getenv("WIN32_TRACE_RANGE") && ((dbg_eip0 >= 0x10010AB0u && dbg_eip0 <= 0x10010B70u) || (dbg_eip0 >= 0x10010D78u && dbg_eip0 <= 0x10010D88u));
+    BOOL dbg_range = ENV_SWITCH("WIN32_TRACE_RANGE") && ((dbg_eip0 >= 0x10010AB0u && dbg_eip0 <= 0x10010B70u) || (dbg_eip0 >= 0x10010D78u && dbg_eip0 <= 0x10010D88u));
     if (dbg_range) {
         fprintf(stderr, "RANGE before EIP=%08X OP=%02X ESP=%08X EBP=%08X EAX=%08X EBX=%08X ECX=%08X EDX=%08X bytes=%02X %02X %02X %02X\n",
                 dbg_eip0, dbg_opcode, cpu->regs.esp, cpu->regs.ebp, cpu->regs.eax, cpu->regs.ebx, cpu->regs.ecx, cpu->regs.edx,
                 read8(cpu, dbg_eip0), read8(cpu, dbg_eip0+1), read8(cpu, dbg_eip0+2), read8(cpu, dbg_eip0+3));
     }
-    if (getenv("WIN32_TRACE_BADFLOW")) {
+    if (ENV_SWITCH("WIN32_TRACE_BADFLOW")) {
         u32 eip0 = cpu->regs.eip - 1;
         static int badflow_count = 0;
         static u32 last_eip = 0, last_op = 0, last_esp = 0, last_eax = 0, last_ebx = 0, last_ecx = 0, last_edx = 0, last_esi = 0, last_edi = 0, last_ebp = 0, last_eflags = 0;
@@ -972,7 +985,7 @@ static void execute_instruction(CPUState* cpu) {
         last_esi = cpu->regs.esi; last_edi = cpu->regs.edi; last_ebp = cpu->regs.ebp; last_eflags = cpu->regs.eflags;
     }
     trace_instruction_if_enabled(cpu, cpu->regs.eip - 1, opcode);
-    if (getenv("WIN32_TRACE_DIRTYFLAG")) {
+    if (ENV_SWITCH("WIN32_TRACE_DIRTYFLAG")) {
         u32 eip0 = cpu->regs.eip - 1;
         static unsigned df_count = 0;
         switch (eip0) {
@@ -992,7 +1005,7 @@ static void execute_instruction(CPUState* cpu) {
         }
     }
 
-    if (getenv("WIN32_TRACE_OBJDISPATCH")) {
+    if (ENV_SWITCH("WIN32_TRACE_OBJDISPATCH")) {
         u32 eip0 = cpu->regs.eip - 1;
         static unsigned od_count = 0;
         if (eip0 >= 0x00418F00u && eip0 <= 0x00419020u && od_count < 2000) {
@@ -1004,7 +1017,7 @@ static void execute_instruction(CPUState* cpu) {
         }
     }
 
-    if (getenv("WIN32_TRACE_CURSORFLOW")) {
+    if (ENV_SWITCH("WIN32_TRACE_CURSORFLOW")) {
         u32 eip0 = cpu->regs.eip - 1;
         static unsigned cflow_count = 0;
         if (((eip0 >= 0x0040AF70u && eip0 <= 0x0040B030u) || (eip0 >= 0x00427A80u && eip0 <= 0x00427AE0u) || (eip0 >= 0x00418700u && eip0 <= 0x00418820u)) && cflow_count < 2000) {
@@ -1014,7 +1027,7 @@ static void execute_instruction(CPUState* cpu) {
         }
     }
 
-    if (getenv("WIN32_TRACE_CNCSBLIT")) {
+    if (ENV_SWITCH("WIN32_TRACE_CNCSBLIT")) {
         u32 eip0 = cpu->regs.eip - 1;
         static unsigned blt_count = 0;
         if (blt_count < 3000 && (eip0 == 0x10015A01u || eip0 == 0x100159E7u || eip0 == 0x100159DCu || eip0 == 0x100159BEu || eip0 == 0x10015958u || eip0 == 0x1001591Fu)) {
@@ -1029,7 +1042,7 @@ static void execute_instruction(CPUState* cpu) {
         }
     }
 
-    if (getenv("WIN32_TRACE_RLE")) {
+    if (ENV_SWITCH("WIN32_TRACE_RLE")) {
         static unsigned rle_count = 0;
         u32 eip0 = cpu->regs.eip - 1;
         if ((eip0 == 0x100126b7u || eip0 == 0x100126bdu || eip0 == 0x100126c0u || eip0 == 0x100126c2u || eip0 == 0x100126c6u || eip0 == 0x10012800u || eip0 == 0x10012802u || eip0 == 0x10012829u) && rle_count < 5000) {
@@ -1057,7 +1070,7 @@ static void execute_instruction(CPUState* cpu) {
      * wrap below zero and it never returns.  HLE the routine with scanline
      * clipping: it preserves the same bit packing and ESI advancement, but caps
      * every run at the remaining pixel width so the row terminates cleanly. */
-    if (dbg_eip0 == 0x10012800u && !getenv("WIN32_DISABLE_CNCS_RLE_HLE")) {
+    if (dbg_eip0 == 0x10012800u && !ENV_SWITCH("WIN32_DISABLE_CNCS_RLE_HLE")) {
         u32 remaining = cpu->regs.ebx;
         u32 esi = cpu->regs.esi;
         u32 edi = cpu->regs.edi;
@@ -3050,7 +3063,7 @@ static void execute_instruction(CPUState* cpu) {
                         u16 target = m.is_reg ? (u16)(*m.reg) : read_rm16(cpu, &m);
                         push16(cpu, (u16)(cpu->regs.eip - (((u32)cpu->regs.cs) << 4)));
                         cpu->regs.eip = (((u32)cpu->regs.cs) << 4) + target;
-                    } else if ((val == 0 || val == 0xFFFFFFFFu) && getenv("WIN32_NULL_CALL_RETURNS")) {
+                    } else if ((val == 0 || val == 0xFFFFFFFFu) && ENV_SWITCH("WIN32_NULL_CALL_RETURNS")) {
                         /* Optional callback slot: emulate a one-argument stdcall no-op. */
                         cpu->regs.esp += 4;
                     } else {
