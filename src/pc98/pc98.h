@@ -52,9 +52,7 @@ typedef struct {
     int cursor_visible;
     int system_line_visible;
     u8 text_screen_mode;
-    /* Resident (TSR) drivers loaded ahead of the game: FMP3 and friends.
-       resident_top is the first paragraph above them, where the game's PSP
-       goes; dos_child_exit ends the loader's private CPU loop. */
+    /* resident_top is the first paragraph above resident DOS children. */
     /* PC-9801-86 sound board.  cpu_hz lets the OPNA convert its master-clock
        timer periods into the emulator's CPU cycle base. */
     PC98Opna opna;
@@ -62,10 +60,6 @@ typedef struct {
     double cpu_hz;
     int sound_enabled;
     int fm_irq_in_service;
-    /* Sound source written into VG2's SAVEDATA.DAT as it is read, or -1 to
-       leave the saved setting alone.  See pc98_set_sound_mode(). */
-    int sound_mode;
-
     u16 resident_top;
     int dos_child_active;
     int dos_child_exit;
@@ -117,9 +111,11 @@ typedef struct {
     u8 egc_shift_load;
     u8 egc_shift_right;
     u8 egc_shift_left;
-    u16 d6_seg;
-    char d7_exec_path[HDI_MAX_PATH];
+    u16 dos_mem_top;
     u16 psp_seg;
+    u16 dos_psp;
+    u16 dos_version;
+    u16 dos_codepage;
     u16 load_seg;
     char program_path[512];
     char asset_dir[512];
@@ -281,17 +277,6 @@ void pc98_set_gdc_clock(PC98 *m, enum PC98GdcClock clock);
 void pc98_destroy(PC98 *m);
 int pc98_mount_hdi(PC98 *m, const char *path);
 int pc98_boot_hdi(PC98 *m);
-int pc98_load_sound_drivers(PC98 *m);
-/* VG2's sound source, as VG_MENU.EXE numbers it: 0 GS, 1 GS+PCM, 2 CD audio,
-   3 FM, 4 FM+PCM, 5 off.  -1 keeps whatever SAVEDATA.DAT holds. */
-#define PC98_SOUND_MODE_SAVED (-1)
-#define PC98_SOUND_MODE_GS     0
-#define PC98_SOUND_MODE_GS_PCM 1
-#define PC98_SOUND_MODE_CD     2
-#define PC98_SOUND_MODE_FM     3
-#define PC98_SOUND_MODE_FM_PCM 4
-#define PC98_SOUND_MODE_OFF    5
-void pc98_set_sound_mode(PC98 *m, int mode);
 void pc98_set_cpu_hz(PC98 *m, double hz);
 int pc98_load_sf2(PC98 *m, const char *path);
 void pc98_set_audio_rate(PC98 *m, unsigned rate);

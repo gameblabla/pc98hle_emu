@@ -1825,10 +1825,18 @@ static void execute_instruction(CPUState* cpu) {
             *rp = mv;
             break;
         }
-        case 0x87: {  /* XCHG r/m32, r32 */
+        case 0x87: {  /* XCHG r/m16/32, r16/32 */
             u8 modrm = read8(cpu, cpu->regs.eip++);
             ModRMResult m = decode_modrm32(cpu, modrm);
             u8 reg = (modrm >> 3) & 0x07;
+            if(operand_size_16){
+                u16 rv = get_reg16(cpu, reg);
+                u16 mv = read_rm16(cpu, &m);
+                write_rm16(cpu, &m, rv);
+                set_reg16(cpu, reg, mv);
+                break;
+            }
+
             u32* rp = get_reg32(cpu, reg);
             u32 rv = *rp;
             u32 mv = m.is_reg ? *m.reg : read32(cpu, m.addr);
@@ -3606,17 +3614,25 @@ static void execute_instruction(CPUState* cpu) {
             u8 modrm = read8(cpu, cpu->regs.eip++);
             ModRMResult m = decode_modrm32(cpu, modrm);
             u8 reg = (modrm >> 3) & 0x07;
-            u32 src = *get_reg32(cpu, reg);
-            u32 val = m.is_reg ? *m.reg : read32(cpu, m.addr);
-            u32 cf = GET_CF(cpu) ? 1 : 0;
-            u32 sub = src + cf;
-            u32 res = val - sub;
-            if (m.is_reg) { *m.reg = res; } else { write32(cpu, m.addr, res); }
-            SET_CF(cpu, (val < src) || (cf && val <= src));
-            SET_ZF(cpu, res == 0);
-            SET_SF(cpu, (res & 0x80000000));
-            SET_OF(cpu, ((val ^ sub) & (val ^ res) & 0x80000000));
-            SET_PF(cpu, res);
+            u32 carry = GET_CF(cpu) ? 1u : 0u;
+            if (operand_size_16) {
+                u16 src = get_reg16(cpu, reg);
+                u16 val = read_rm16(cpu, &m);
+                u16 res = (u16)(val - src - carry);
+                write_rm16(cpu, &m, res);
+                set_sbb16_flags(cpu, val, src, (u16)carry, res);
+            } else {
+                u32 src = *get_reg32(cpu, reg);
+                u32 val = m.is_reg ? *m.reg : read32(cpu, m.addr);
+                u32 sub = src + carry;
+                u32 res = val - sub;
+                if (m.is_reg) { *m.reg = res; } else { write32(cpu, m.addr, res); }
+                SET_CF(cpu, (val < src) || (carry && val <= src));
+                SET_ZF(cpu, res == 0);
+                SET_SF(cpu, (res & 0x80000000));
+                SET_OF(cpu, ((val ^ sub) & (val ^ res) & 0x80000000));
+                SET_PF(cpu, res);
+            }
             break;
         }
         /* SBB Gv, Ev */
@@ -3624,17 +3640,25 @@ static void execute_instruction(CPUState* cpu) {
             u8 modrm = read8(cpu, cpu->regs.eip++);
             ModRMResult m = decode_modrm32(cpu, modrm);
             u8 reg = (modrm >> 3) & 0x07;
-            u32 src = m.is_reg ? *m.reg : read32(cpu, m.addr);
-            u32 dst = *get_reg32(cpu, reg);
-            u32 cf = GET_CF(cpu) ? 1 : 0;
-            u32 sub = src + cf;
-            u32 res = dst - sub;
-            *get_reg32(cpu, reg) = res;
-            SET_CF(cpu, (dst < src) || (cf && dst <= src));
-            SET_ZF(cpu, res == 0);
-            SET_SF(cpu, (res & 0x80000000));
-            SET_OF(cpu, ((dst ^ sub) & (dst ^ res) & 0x80000000));
-            SET_PF(cpu, res);
+            u32 carry = GET_CF(cpu) ? 1u : 0u;
+            if (operand_size_16) {
+                u16 src = read_rm16(cpu, &m);
+                u16 dst = get_reg16(cpu, reg);
+                u16 res = (u16)(dst - src - carry);
+                set_reg16(cpu, reg, res);
+                set_sbb16_flags(cpu, dst, src, (u16)carry, res);
+            } else {
+                u32 src = m.is_reg ? *m.reg : read32(cpu, m.addr);
+                u32 dst = *get_reg32(cpu, reg);
+                u32 sub = src + carry;
+                u32 res = dst - sub;
+                *get_reg32(cpu, reg) = res;
+                SET_CF(cpu, (dst < src) || (carry && dst <= src));
+                SET_ZF(cpu, res == 0);
+                SET_SF(cpu, (res & 0x80000000));
+                SET_OF(cpu, ((dst ^ sub) & (dst ^ res) & 0x80000000));
+                SET_PF(cpu, res);
+            }
             break;
         }
         /* SBB Gb, Eb */
@@ -3929,6 +3953,28 @@ static void execute_instruction(CPUState* cpu) {
         case 0x0F: {
             u8 opcode2 = read8(cpu, cpu->regs.eip++);
             switch (opcode2) {
+                case 0x01: { /* System instructions. */
+                    u8 modrm = read8(cpu, cpu->regs.eip++);
+                    u8 subop = (modrm >> 3) & 0x07;
+                    ModRMResult m = decode_modrm32(cpu, modrm);
+                    if(subop == 4){ /* SMSW r/m16 */
+                        write_rm16(cpu, &m, (u16)cpu->regs.cr0);
+                        break;
+                    }
+                    if(subop == 6){ /* LMSW r/m16 */
+                        u32 old_pe = cpu->regs.cr0 & 1u;
+                        cpu->regs.cr0 = (cpu->regs.cr0 & ~0x0fu) |
+                            (read_rm16(cpu, &m) & 0x0fu) | old_pe;
+                        cpu->protected_mode = (cpu->regs.cr0 & 1u) != 0;
+                        cpu->real_mode = !cpu->protected_mode;
+                        break;
+                    }
+
+                    fprintf(stderr, "Unknown 0x0F01 subop: %u at EIP=0x%08X\n",
+                            subop, cpu->regs.eip - 2);
+                    cpu->halted = true;
+                    break;
+                }
                 /* SHLD / SHRD (double-precision shift) */
                 case 0xA4: case 0xA5: case 0xAC: case 0xAD: {
                     u8 modrm = read8(cpu, cpu->regs.eip++);

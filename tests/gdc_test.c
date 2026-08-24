@@ -11,12 +11,19 @@ enum {
     GDC_PRAM_START = 12,
     GDC_PRAM_COUNT = 4,
     KAO_INT = 0x83,
-    SHSW_INT = 0xD7,
     DOS_INT = 0x21,
     DOS_GET_LISTS = 0x52,
+    DOS_SET_PSP = 0x50,
+    DOS_GET_PSP = 0x51,
+    DOS_GET_VERSION = 0x30,
+    DOS_VERSION_620 = 0x1406,
+    DOS_VERSION_500 = 0x0005,
+    DOS_GET_DBCS = 0x63,
+    DOS_CREATE_PSP = 0x26,
+    DOS_FIND_FIRST = 0x4E,
     DOS_RESIZE_BLOCK = 0x4A,
     DOS_FIRST_MCB_SEG = 0x0040,
-    DOS_SHARED_SEG = 0x9A00,
+    DOS_MEMORY_TOP = 0xA000,
     PSP_ENV_OFF = 0x2C,
     TEST_RESIDENT_TOP = 0x0A1D,
     TEST_ENV_PARAS = 0x0010,
@@ -26,12 +33,10 @@ enum {
     MCB_SIZE_OFF = 0x03,
     CRT_INT = 0x0A,
     FILE_INT = 0xD3,
-    SHARED_INT = 0xD6,
     OLD_PROGRAM_SEG = 0x1200,
     RESIDENT_HANDLER_SEG = 0x0800,
     HANDLER_OFF = 0x0100,
     STUB_SEG = 0xF000,
-    DRIVER_STUB_OFF = 0xF000,
     TEST_HANDLER_SEG = 0x0100,
     TEST_HANDLER_OFF = 0x0123,
     TEST_CALLER_SEG = 0x0200,
@@ -56,10 +61,16 @@ enum {
     RETURN_GROUP = 3,
     RETURN_GROUP_BIT = 0x10,
     DPMI_INT = 0x31,
+    EXTMEM_INT = 0x1F,
+    EXTMEM_COPY = 0x90,
     DPMI_SIMULATE_INT = 0x0300,
     RMCS_ADDR = 0x1000,
     RMCS_EAX_OFF = 0x1C,
     SETUP_HEADER_SIZE = 32,
+    EXTMEM_DESC = 0x0200,
+    EXTMEM_SRC = 0x1200,
+    EXTMEM_DST = 0x110000,
+    TEST_NEW_PSP = 0x3000,
 };
 
 static int add_disk_file(HDI *h, const char *path, const u8 *data,
@@ -81,7 +92,9 @@ static int test_fdi_boot_shell(void){
     static const u8 setup[SETUP_HEADER_SIZE] = {
         0xFA, 0xEB, 0x1D, 0x90, 0x80, 0x32, 0x50, 0x55,
         0x59, 0x4F, 0x39, 0x38, 0x2D, 0x31,
+        [16] = 0xB4, 0x30, 0xCD, 0x21, 0x3D, 0x05, 0x00, 0x74,
     };
+    static const u8 game_launcher[] = { 0xCD, 0x20 };
     PC98 *m = malloc(sizeof(*m));
     if(!m || !pc98_init(m, 1)){
         free(m);
@@ -91,9 +104,12 @@ static int test_fdi_boot_shell(void){
     m->hdi_mounted = 1;
     int added = add_disk_file(&m->hdi, "CONFIG.SYS", config,
                               sizeof(config) - 1u) &&
-        add_disk_file(&m->hdi, "SETUP.COM", setup, sizeof(setup));
+        add_disk_file(&m->hdi, "SETUP.COM", setup, sizeof(setup)) &&
+        add_disk_file(&m->hdi, "GAME\\START.EXE", game_launcher,
+                      sizeof(game_launcher));
     int booted = added && pc98_boot_hdi(m);
-    int failed = !booted || strcmp(m->program_path, "SETUP.COM") != 0;
+    int failed = !booted || strcmp(m->program_path, "SETUP.COM") != 0 ||
+        m->dos_version != DOS_VERSION_500;
     if(failed){
         fprintf(stderr, "FDI did not boot CONFIG.SYS shell\n");
     }
@@ -127,6 +143,37 @@ static int test_dos_verify_flag(void){
         fprintf(stderr,"DOS verification flag halted the guest\n");
     }
 
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
+static int test_dos_wildcard(void){
+    static const u8 program[] = { 0xCD, 0x20 };
+    static const char pattern[] = "DRIVER.???";
+    PC98 *m=malloc(sizeof(*m));
+    if(!m || !pc98_init(m,1)){
+        free(m);
+        return 1;
+    }
+
+    m->hdi_mounted=1;
+    int added=add_disk_file(&m->hdi,"TOOLS\\DRIVER.COM",program,
+                            sizeof(program));
+    u32 address=(u32)TEST_CALLER_SEG<<4;
+    memcpy(m->mem+address,pattern,sizeof(pattern));
+    m->dta_seg=TEST_CALLER_SEG;
+    m->dta_off=0x0100;
+    m->cpu.regs.ds=TEST_CALLER_SEG;
+    m->cpu.regs.edx=0;
+    m->cpu.regs.eax=DOS_FIND_FIRST<<8;
+    pc98_interrupt(&m->cpu,DOS_INT);
+    int failed=!added || (m->cpu.regs.eflags&1u);
+    if(failed){
+        fprintf(stderr,"DOS question-mark wildcard failed\n");
+    }
+
+    hdi_unmount(&m->hdi);
     pc98_destroy(m);
     free(m);
     return failed;
@@ -279,36 +326,6 @@ static int test_bios_key_group(void){
     return failed;
 }
 
-static int test_driver_stub_int(void){
-    PC98 *m = malloc(sizeof(*m));
-    if(!m){
-        return 1;
-    }
-    if(!pc98_init(m, 1)){
-        free(m);
-        return 1;
-    }
-
-    u32 ivt = SHARED_INT * 4u;
-    m->mem[ivt] = DRIVER_STUB_OFF & 0xffu;
-    m->mem[ivt + 1] = DRIVER_STUB_OFF >> 8;
-    m->mem[ivt + 2] = STUB_SEG & 0xffu;
-    m->mem[ivt + 3] = STUB_SEG >> 8;
-    m->cpu.regs.eax = 0;
-
-    pc98_interrupt(&m->cpu, SHARED_INT);
-
-    int failed = (u16)m->cpu.regs.eax != DOS_SHARED_SEG ||
-        m->cpu.regs.cs == STUB_SEG;
-    if(failed){
-        fprintf(stderr, "ROM sentinel entered as guest code\n");
-    }
-
-    pc98_destroy(m);
-    free(m);
-    return failed;
-}
-
 static int test_exec_psp(void){
     static const u8 mz[32] = {
         'M', 'Z', 32, 0, 1, 0, 0, 0,
@@ -362,7 +379,7 @@ static int test_exec_psp(void){
     u16 mcb_size = m->mem[program_mcb + MCB_SIZE_OFF] |
         ((u16)m->mem[program_mcb + MCB_SIZE_OFF + 1] << 8);
     int failed = m->psp_seg != TEST_RESIDENT_TOP + TEST_ENV_PARAS + 2 ||
-        initial_end != DOS_SHARED_SEG ||
+        initial_end != DOS_MEMORY_TOP ||
         resized_end != m->psp_seg + TEST_BLOCK_PARAS ||
         env_seg != TEST_RESIDENT_TOP + 1 || m->mem[env] != 0 || m->mem[env + 1] != 0 ||
         m->mem[env + 2] != 1 || m->mem[env + 3] != 0 ||
@@ -393,6 +410,27 @@ static int test_dos_info(void){
         return 1;
     }
 
+    m->cpu.regs.eax = DOS_GET_VERSION << 8;
+    pc98_interrupt(&m->cpu, DOS_INT);
+    int version_failed = (u16)m->cpu.regs.eax != DOS_VERSION_620;
+
+    m->cpu.regs.eax = DOS_GET_DBCS << 8;
+    pc98_interrupt(&m->cpu, DOS_INT);
+    u32 dbcs = ((u32)m->cpu.regs.ds << 4) + (u16)m->cpu.regs.esi;
+    int dbcs_failed = m->cpu.halted || dbcs + 4 >= PC98_MEM_SIZE ||
+        m->mem[dbcs] != 0x81 || m->mem[dbcs + 1] != 0x9F ||
+        m->mem[dbcs + 2] != 0xE0 || m->mem[dbcs + 3] != 0xFC ||
+        m->mem[dbcs + 4] != 0;
+    m->cpu.halted = false;
+
+    m->cpu.regs.eax = DOS_SET_PSP << 8;
+    m->cpu.regs.ebx = TEST_CALLER_SEG;
+    pc98_interrupt(&m->cpu, DOS_INT);
+    m->cpu.regs.eax = DOS_GET_PSP << 8;
+    m->cpu.regs.ebx = 0;
+    pc98_interrupt(&m->cpu, DOS_INT);
+    int psp_failed = (u16)m->cpu.regs.ebx != TEST_CALLER_SEG;
+
     m->cpu.regs.eax = DOS_GET_LISTS << 8;
     pc98_interrupt(&m->cpu, DOS_INT);
 
@@ -402,7 +440,8 @@ static int test_dos_info(void){
         first_mcb = m->mem[ptr - 2] |
             ((u16)m->mem[ptr - 1] << 8);
     }
-    int failed = first_mcb != DOS_FIRST_MCB_SEG || m->cpu.halted;
+    int failed = version_failed || dbcs_failed || psp_failed ||
+        first_mcb != DOS_FIRST_MCB_SEG || m->cpu.halted;
     if(failed){
         fprintf(stderr, "DOS list of lists is missing\n");
     }
@@ -412,30 +451,33 @@ static int test_dos_info(void){
     return failed;
 }
 
-static int test_shsw_hle_int(void){
+static int test_create_psp(void){
     PC98 *m = malloc(sizeof(*m));
-    if(!m){
-        return 1;
-    }
-    if(!pc98_init(m, 1)){
+    if(!m || !pc98_init(m, 1)){
         free(m);
         return 1;
     }
 
-    u32 ivt = SHSW_INT * 4u;
-    m->mem[ivt] = 0;
-    m->mem[ivt + 1] = 0;
-    m->mem[ivt + 2] = TEST_HANDLER_SEG & 0xffu;
-    m->mem[ivt + 3] = TEST_HANDLER_SEG >> 8;
-    m->cpu.regs.cs = TEST_CALLER_SEG;
-    m->cpu.regs.eip = TEST_CALLER_SEG << 4;
-    m->cpu.regs.eax = 2;
+    m->dos_psp = TEST_CALLER_SEG;
+    u32 parent = (u32)TEST_CALLER_SEG << 4;
+    m->mem[parent + 2] = 0x00;
+    m->mem[parent + 3] = 0x90;
+    m->mem[parent + 0x80] = 1;
+    m->mem[parent + 0x81] = 'X';
+    m->cpu.regs.eax = DOS_CREATE_PSP << 8;
+    m->cpu.regs.edx = TEST_NEW_PSP;
 
-    pc98_interrupt(&m->cpu, SHSW_INT);
+    pc98_interrupt(&m->cpu, DOS_INT);
 
-    int failed = m->cpu.regs.cs != TEST_CALLER_SEG;
+    u32 child = (u32)TEST_NEW_PSP << 4;
+    u16 child_parent = m->mem[child + 0x16] |
+        ((u16)m->mem[child + 0x17] << 8);
+    int failed = m->cpu.halted || m->mem[child] != 0xcd ||
+        m->mem[child + 1] != 0x20 || child_parent != TEST_CALLER_SEG ||
+        m->mem[child + 0x80] != 1 || m->mem[child + 0x81] != 'X' ||
+        (u8)m->cpu.regs.eax != 0xf0;
     if(failed){
-        fprintf(stderr, "INT D7 bypassed its HLE bridge\n");
+        fprintf(stderr, "DOS create PSP failed\n");
     }
 
     pc98_destroy(m);
@@ -469,6 +511,41 @@ static int test_guest_int(void){
         m->cpu.regs.eip != expected_eip;
     if(failed){
         fprintf(stderr, "DOS child INT 83 did not enter its guest handler\n");
+    }
+
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
+static int test_extmem_copy(void){
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    static const u8 expected[] = { 0x12, 0x34, 0x56, 0x78 };
+    memcpy(m->mem + EXTMEM_SRC, expected, sizeof(expected));
+    m->mem[EXTMEM_DESC + 0x12] = EXTMEM_SRC & 0xffu;
+    m->mem[EXTMEM_DESC + 0x13] = (EXTMEM_SRC >> 8) & 0xffu;
+    m->mem[EXTMEM_DESC + 0x14] = (EXTMEM_SRC >> 16) & 0xffu;
+    m->mem[EXTMEM_DESC + 0x17] = EXTMEM_SRC >> 24;
+    m->mem[EXTMEM_DESC + 0x1a] = EXTMEM_DST & 0xffu;
+    m->mem[EXTMEM_DESC + 0x1b] = (EXTMEM_DST >> 8) & 0xffu;
+    m->mem[EXTMEM_DESC + 0x1c] = (EXTMEM_DST >> 16) & 0xffu;
+    m->mem[EXTMEM_DESC + 0x1f] = EXTMEM_DST >> 24;
+    m->cpu.regs.eax = EXTMEM_COPY << 8;
+    m->cpu.regs.ebx = EXTMEM_DESC;
+    m->cpu.regs.ecx = sizeof(expected);
+    m->cpu.regs.eflags |= EFLAGS_CF;
+
+    pc98_interrupt(&m->cpu, EXTMEM_INT);
+
+    int failed = m->cpu.halted || (m->cpu.regs.eflags & EFLAGS_CF) ||
+        memcmp(m->mem + EXTMEM_DST, expected, sizeof(expected));
+    if(failed){
+        fprintf(stderr, "INT 1Fh extended-memory copy failed\n");
     }
 
     pc98_destroy(m);
@@ -521,6 +598,9 @@ int main(void){
     if(test_dos_verify_flag()){
         return 1;
     }
+    if(test_dos_wildcard()){
+        return 1;
+    }
 
     if(test_input_reset()){
         return 1;
@@ -535,10 +615,6 @@ int main(void){
         return 1;
     }
 
-    if(test_driver_stub_int()){
-        return 1;
-    }
-
     if(test_exec_psp()){
         return 1;
     }
@@ -547,11 +623,15 @@ int main(void){
         return 1;
     }
 
-    if(test_shsw_hle_int()){
+    if(test_create_psp()){
         return 1;
     }
 
     if(test_guest_int()){
+        return 1;
+    }
+
+    if(test_extmem_copy()){
         return 1;
     }
 

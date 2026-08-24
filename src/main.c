@@ -103,15 +103,6 @@ static s16 g_audio_ring[AUDIO_RING * 2];
 static volatile unsigned g_audio_write;
 static volatile unsigned g_audio_read;
 
-static int sound_mode(const char *name){
-    static const char *names[] = { "midi", "midi-pcm", "cd", "fm", "fm-pcm", "off" };
-    for(unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++){
-        if(strcmp(name,names[i])==0) return (int)i;
-    }
-    if(strcmp(name,"saved")==0) return PC98_SOUND_MODE_SAVED;
-    return -2;
-}
-
 static void audio_callback(void *userdata, Uint8 *stream, int len){
     (void)userdata;
     s16 *out = (s16*)stream;
@@ -182,7 +173,7 @@ static void apply_autokey(PC98 *m, const char *name){
     else if(strcmp(name,"F")==0){ pc98_set_keycode(m,0x20,PC98_KEY_DOWN); }
     else if(strcmp(name,"B")==0){ pc98_set_keycode(m,0x2d,PC98_KEY_DOWN); }
     else if(strcmp(name,"H")==0){ pc98_set_keycode(m,0x22,PC98_KEY_DOWN); }
-    /* VG2's loaded control table maps player one to the numeric keypad. */
+    /* Player-one aliases use the PC-98 numeric keypad. */
     else if(strcmp(name,"KP8")==0 || strcmp(name,"P1UP")==0){ pc98_set_keycode(m,0x43,PC98_KEY_DOWN); }
     else if(strcmp(name,"KP4")==0 || strcmp(name,"P1LEFT")==0){ pc98_set_keycode(m,0x46,PC98_KEY_DOWN); }
     else if(strcmp(name,"KP2")==0 || strcmp(name,"P1DOWN")==0){ pc98_set_keycode(m,0x4b,PC98_KEY_DOWN); }
@@ -241,29 +232,14 @@ int main(int argc, char **argv){
        the guest which one, and titles program their display pitch from it.
        Variable Geo 2 expects the 2.5MHz default. */
     enum PC98GdcClock gdc_clock = PC98_GDC_CLOCK_2_5MHZ;
-    /* 16MHz is the slowest 386 PC-98 that runs VG2's opening without dropping
-       VSync frames; beyond it the title is display-locked and plays the same. */
+    /* Model a common 16 MHz 386-class PC-98. */
     double cpu_mhz = 16.0;
-    int selected_sound_mode = PC98_SOUND_MODE_SAVED;
-    /* Load VG2's real FMP3/MIMIC/PCM4DRV TSRs instead of stubbing INT D2h.
-       The opening's scene timing comes out of FMP3's song clock, so this is
-       on by default; --no-fm-driver falls back to the HLE stubs. */
-    int fm_driver = 1;
     for(int i=1;i<argc;i++){
         if(strcmp(argv[i],"--dump-bmp")==0 && i+1<argc) dump = argv[++i];
         else if(strcmp(argv[i],"--hdi")==0 && i+1<argc) hdi = argv[++i];
         else if(strcmp(argv[i],"--frames")==0 && i+1<argc) max_frames = (unsigned)strtoul(argv[++i],0,0);
         else if(strcmp(argv[i],"--wav")==0 && i+1<argc) wav_path = argv[++i];
         else if(strcmp(argv[i],"--sf2")==0 && i+1<argc) sf2_path = argv[++i];
-        else if(strcmp(argv[i],"--fm-driver")==0) fm_driver = 1;
-        else if(strcmp(argv[i],"--no-fm-driver")==0) fm_driver = 0;
-        else if(strcmp(argv[i],"--sound-mode")==0 && i+1<argc){
-            selected_sound_mode = sound_mode(argv[++i]);
-            if(selected_sound_mode < -1){
-                fprintf(stderr,"--sound-mode expects fm, fm-pcm, midi, midi-pcm, cd, off, or saved\n");
-                return 1;
-            }
-        }
         else if(strcmp(argv[i],"--cpu-mhz")==0 && i+1<argc){
             cpu_mhz = strtod(argv[++i],NULL);
             if(!(cpu_mhz > 0.0)){ fprintf(stderr,"--cpu-mhz expects a positive clock in MHz\n"); return 1; }
@@ -289,12 +265,10 @@ int main(int argc, char **argv){
     if(!pc98_load_sf2(&m, sf2_path)){
         fprintf(stderr,"could not load SoundFont %s\n", sf2_path);
     }
-    pc98_set_sound_mode(&m, selected_sound_mode);
     pc98_set_gdc_clock(&m, gdc_clock);
     pc98_set_cpu_hz(&m, cpu_hz);
     if(hdi){
         if(!pc98_mount_hdi(&m,hdi)){ fprintf(stderr,"could not mount HDI %s\n",hdi); return 1; }
-        if(fm_driver) pc98_load_sound_drivers(&m);
         if(!pc98_boot_hdi(&m)){ fprintf(stderr,"could not boot disk executable\n"); return 1; }
     }
     else if(guest){ if(!pc98_load_program(&m,guest)){ fprintf(stderr,"could not load %s; using built-in demo\n",guest); pc98_load_builtin_text_demo(&m); } }
@@ -316,11 +290,7 @@ int main(int argc, char **argv){
     AutoKeyEvent autokey_events[128];
     unsigned autokey_event_count = parse_autokey_script(getenv("PC98_AUTOKEY_SCRIPT"),
                                                          autokey_events, 128);
-    /* One emulator frame is one PC-98 vertical period, so the cycles handed
-       to the CPU per frame set the emulated machine's clock.  Games that pace
-       themselves off VSync only look right when the CPU gets as many cycles
-       between retraces as real hardware does; VG2's opening needs a 386-class
-       machine before it stops dropping frames. */
+    /* Give the CPU one machine clock's worth of cycles per vertical period. */
     unsigned insn_budget = (unsigned)(cpu_hz / PC98_VSYNC_HZ);
     const char *ib = getenv("PC98_INSN_BUDGET");
     if(ib) insn_budget = (unsigned)strtoul(ib,0,0);
@@ -347,11 +317,11 @@ int main(int argc, char **argv){
     /* Sound only makes sense when frames are paced in real time. */
     int audio_open = 0;
     unsigned audio_pairs_per_frame = (unsigned)((double)AUDIO_RATE / PC98_VSYNC_HZ);
-    if(wav_path && fm_driver){
+    if(wav_path){
         wav_open(wav_path, AUDIO_RATE);
         pc98_set_audio_rate(&m, AUDIO_RATE);
     }
-    if(!fast && fm_driver){
+    if(!fast){
         SDL_AudioSpec want, got;
         memset(&want,0,sizeof(want));
         want.freq = AUDIO_RATE;
@@ -431,7 +401,7 @@ int main(int argc, char **argv){
         /* HLT is an interrupt wait state, not process termination.  The next
            enabled CRTV IRQ wakes the CPU in pc98_raise_irq_vector(). */
     }
-    { u32 csbase=((u32)m.cpu.regs.cs)<<4; u16 ip=(m.cpu.regs.eip>=csbase && m.cpu.regs.eip<csbase+0x10000u)?(u16)(m.cpu.regs.eip-csbase):(u16)m.cpu.regs.eip; fprintf(stderr,"final cpu phys_eip=%08X cs:ip=%04X:%04X ds=%04X ss:sp=%04X:%04X ax=%04X bx=%04X cx=%04X dx=%04X halted=%d cycles=%llu crtv_armed=%u crtv_pending=%u\n",m.cpu.regs.eip,m.cpu.regs.cs,ip,m.cpu.regs.ds,m.cpu.regs.ss,(unsigned)(m.cpu.regs.esp&0xffff),(unsigned)(m.cpu.regs.eax&0xffff),(unsigned)(m.cpu.regs.ebx&0xffff),(unsigned)(m.cpu.regs.ecx&0xffff),(unsigned)(m.cpu.regs.edx&0xffff),m.cpu.halted,(unsigned long long)m.cpu.cycle_count,m.gdc_crtv_irq_armed,m.gdc_crtv_irq_pending); u32 ivt0a=0x0Au*4u; u16 int0a_off=(u16)(m.mem[ivt0a]|((u16)m.mem[ivt0a+1]<<8)); u16 int0a_seg=(u16)(m.mem[ivt0a+2]|((u16)m.mem[ivt0a+3]<<8)); fprintf(stderr,"final eflags=%08X int0A=%04X:%04X d6=%04X\n",m.cpu.regs.eflags,int0a_seg,int0a_off,m.d6_seg); }
+    { u32 csbase=((u32)m.cpu.regs.cs)<<4; u16 ip=(m.cpu.regs.eip>=csbase && m.cpu.regs.eip<csbase+0x10000u)?(u16)(m.cpu.regs.eip-csbase):(u16)m.cpu.regs.eip; fprintf(stderr,"final cpu phys_eip=%08X cs:ip=%04X:%04X ds=%04X ss:sp=%04X:%04X ax=%04X bx=%04X cx=%04X dx=%04X halted=%d cycles=%llu crtv_armed=%u crtv_pending=%u\n",m.cpu.regs.eip,m.cpu.regs.cs,ip,m.cpu.regs.ds,m.cpu.regs.ss,(unsigned)(m.cpu.regs.esp&0xffff),(unsigned)(m.cpu.regs.eax&0xffff),(unsigned)(m.cpu.regs.ebx&0xffff),(unsigned)(m.cpu.regs.ecx&0xffff),(unsigned)(m.cpu.regs.edx&0xffff),m.cpu.halted,(unsigned long long)m.cpu.cycle_count,m.gdc_crtv_irq_armed,m.gdc_crtv_irq_pending); u32 ivt0a=0x0Au*4u; u16 int0a_off=(u16)(m.mem[ivt0a]|((u16)m.mem[ivt0a+1]<<8)); u16 int0a_seg=(u16)(m.mem[ivt0a+2]|((u16)m.mem[ivt0a+3]<<8)); fprintf(stderr,"final eflags=%08X int0A=%04X:%04X dos_top=%04X\n",m.cpu.regs.eflags,int0a_seg,int0a_off,m.dos_mem_top); }
     if(dump){ pc98_render(&m); SDL_SaveBMP(m.screen, dump); }
     const char *memdump = getenv("PC98_DUMP_MEM");
     if(memdump){ FILE *mf=fopen(memdump,"wb"); if(mf){ fwrite(m.mem,1,PC98_MEM_SIZE,mf); fclose(mf); } }

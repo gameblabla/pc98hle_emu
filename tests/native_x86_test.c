@@ -55,6 +55,106 @@ static int test_into(void){
     return 1;
 }
 
+static int test_xchg16(void){
+    enum { DATA_ADDR = 0x100 };
+    static const unsigned char code[] = {
+        0x87, 0x06, DATA_ADDR & 0xff, DATA_ADDR >> 8,
+    };
+    unsigned char memory[TEST_MEM_SIZE] = { 0 };
+    CPUState cpu;
+    memcpy(memory, code, sizeof(code));
+    memory[DATA_ADDR] = 0x78;
+    memory[DATA_ADDR + 1] = 0x56;
+    memory[DATA_ADDR + 2] = 0xbc;
+    memory[DATA_ADDR + 3] = 0x9a;
+    i386_init(&cpu, memory, sizeof(memory));
+    cpu.regs.eax = 0xaabb1234;
+
+    i386_step(&cpu);
+
+    int failed = cpu.regs.eax != 0xaabb5678 ||
+        memory[DATA_ADDR] != 0x34 || memory[DATA_ADDR + 1] != 0x12 ||
+        memory[DATA_ADDR + 2] != 0xbc || memory[DATA_ADDR + 3] != 0x9a;
+    if(failed){
+        fprintf(stderr, "16-bit XCHG changed adjacent data\n");
+    }
+
+    return failed;
+}
+
+static int test_smsw(void){
+    static const unsigned char code[] = {
+        0x0f, 0x01, 0xe0, /* SMSW AX */
+    };
+    unsigned char memory[TEST_MEM_SIZE] = { 0 };
+    CPUState cpu;
+    memcpy(memory, code, sizeof(code));
+    i386_init(&cpu, memory, sizeof(memory));
+    cpu.regs.eax = 0xaabbccdd;
+    cpu.regs.cr0 = 0x80000011;
+
+    i386_step(&cpu);
+
+    int failed = cpu.halted || cpu.regs.eax != 0xaabb0011;
+    if(failed){
+        fprintf(stderr, "SMSW did not return CR0 status\n");
+    }
+
+    return failed;
+}
+
+static int test_lmsw(void){
+    static const unsigned char code[] = {
+        0x0f, 0x01, 0xf0, /* LMSW AX */
+    };
+    unsigned char memory[TEST_MEM_SIZE] = { 0 };
+    CPUState cpu;
+    memcpy(memory, code, sizeof(code));
+    i386_init(&cpu, memory, sizeof(memory));
+    cpu.regs.eax = 0x0005;
+    cpu.regs.cr0 = 0x80000000;
+
+    i386_step(&cpu);
+
+    int failed = cpu.halted || cpu.regs.cr0 != 0x80000005 ||
+        !cpu.protected_mode || cpu.real_mode;
+    if(failed){
+        fprintf(stderr, "LMSW did not update CR0 status\n");
+    }
+
+    return failed;
+}
+
+static int test_sbb16(void){
+    enum { DATA_ADDR = 0x100 };
+    static const unsigned char code[] = {
+        0x19, 0x16, DATA_ADDR & 0xff, DATA_ADDR >> 8,
+        0x1b, 0xd0,
+    };
+    unsigned char memory[TEST_MEM_SIZE] = { 0 };
+    CPUState cpu;
+    memcpy(memory, code, sizeof(code));
+    memory[DATA_ADDR] = 5;
+    memory[DATA_ADDR + 2] = 0xbc;
+    memory[DATA_ADDR + 3] = 0x9a;
+    i386_init(&cpu, memory, sizeof(memory));
+    cpu.regs.eax = 1;
+    cpu.regs.edx = 0xaabb0001;
+
+    i386_step(&cpu);
+    int memory_failed = memory[DATA_ADDR] != 4 ||
+        memory[DATA_ADDR + 2] != 0xbc || memory[DATA_ADDR + 3] != 0x9a;
+
+    cpu.regs.edx = 0xaabb0005;
+    i386_step(&cpu);
+    int register_failed = cpu.regs.edx != 0xaabb0004;
+    if(memory_failed || register_failed){
+        fprintf(stderr, "16-bit SBB changed adjacent data\n");
+    }
+
+    return memory_failed || register_failed;
+}
+
 static long double st(const X87State *x87, unsigned index){
     unsigned top = (x87->sw >> X87_TOP_SHIFT) & (X87_REG_COUNT - 1);
 
@@ -131,6 +231,22 @@ int main(void){
     }
 
     if(test_into()){
+        return 1;
+    }
+
+    if(test_xchg16()){
+        return 1;
+    }
+
+    if(test_smsw()){
+        return 1;
+    }
+
+    if(test_lmsw()){
+        return 1;
+    }
+
+    if(test_sbb16()){
         return 1;
     }
 
