@@ -49,6 +49,7 @@ static unsigned long g_traps;     /* native burst count, for the trace         *
 #define TRAMP_PAGE 4096u
 #define STUB_OFF   0u          /* offset of stub within the trampoline page   */
 #define PARAM_OFF  256u        /* offset of parameter block within that page  */
+#define FLAT_LIMIT_PAGES 0xFFFFFu
 
 /* Parameter block field offsets (relative to the trampoline page base). */
 enum {
@@ -101,20 +102,31 @@ static uint8_t g_host_fpu[512] __attribute__((aligned(16)));  /* emulator's own 
 static uint8_t g_guest_fpu[512] __attribute__((aligned(16))); /* guest's        */
 
 /* ---- x87 <-> FXSAVE translation ------------------------------------------ */
-/* CPUState keeps ST(i) as physical long double st[i] plus cw/sw/tw; FXSAVE
- * stores the same 8 physical registers as 80-bit values at byte 32+16*i. */
+/* CPUState stores physical x87 registers. FXSAVE stores logical ST(0..7), so
+ * rotate values through TOP while preserving the physical abridged tags. */
+
+enum {
+    X87_REG_COUNT = 8,
+    X87_TOP_SHIFT = 11,
+    X87_VALUE_OFFSET = 32,
+    X87_VALUE_STRIDE = 16,
+};
 
 static void fpu_to_fxsave(const X87State *x, uint8_t *buf) {
     memset(buf, 0, 512);
     *(uint16_t *)(buf + 0) = x->cw;
     *(uint16_t *)(buf + 2) = x->sw;
     uint8_t ftw = 0;                         /* FXSAVE uses 1 abridged bit/reg */
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < X87_REG_COUNT; i++)
         if (((x->tw >> (2 * i)) & 3) != 3) ftw |= (uint8_t)(1u << i);
     buf[4] = ftw;
     *(uint32_t *)(buf + 24) = 0x1F80u;       /* default MXCSR                  */
-    for (int i = 0; i < 8; i++)
-        memcpy(buf + 32 + 16 * i, &x->st[i], 10);
+    unsigned top = (x->sw >> X87_TOP_SHIFT) & (X87_REG_COUNT - 1);
+    for (int i = 0; i < X87_REG_COUNT; i++) {
+        unsigned physical = (top + (unsigned)i) & (X87_REG_COUNT - 1);
+        memcpy(buf + X87_VALUE_OFFSET + X87_VALUE_STRIDE * i,
+               &x->st[physical], 10);
+    }
 }
 
 static void fxsave_to_fpu(const uint8_t *buf, X87State *x) {
@@ -122,11 +134,15 @@ static void fxsave_to_fpu(const uint8_t *buf, X87State *x) {
     x->sw = *(const uint16_t *)(buf + 2);
     uint8_t ftw = buf[4];
     x->tw = 0;
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < X87_REG_COUNT; i++)
         if (!(ftw & (1u << i))) x->tw |= (uint16_t)(3u << (2 * i)); /* empty=3 */
     memset(x->st, 0, sizeof(x->st));
-    for (int i = 0; i < 8; i++)
-        memcpy(&x->st[i], buf + 32 + 16 * i, 10);
+    unsigned top = (x->sw >> X87_TOP_SHIFT) & (X87_REG_COUNT - 1);
+    for (int i = 0; i < X87_REG_COUNT; i++) {
+        unsigned physical = (top + (unsigned)i) & (X87_REG_COUNT - 1);
+        memcpy(&x->st[physical],
+               buf + X87_VALUE_OFFSET + X87_VALUE_STRIDE * i, 10);
+    }
 }
 
 /* ---- signal trap --------------------------------------------------------- */
@@ -215,9 +231,10 @@ static int native_init(CPUState *cpu) {
     uint64_t  end  = (uint64_t)base + g_size + TRAMP_PAGE;
     if (base == 0 || end > 0xFFFFFFFFull) return 0;    /* must fit a 32-bit base*/
 
-    unsigned limit_pages = (unsigned)(((uint64_t)g_size + TRAMP_PAGE) >> 12) - 1u;
-    if (!ldt_set(0, (unsigned)base, limit_pages, 1)) return 0;
-    if (!ldt_set(1, (unsigned)base, limit_pages, 0)) return 0;
+    /* DJGPP probes DS with LSL before enabling near pointers. Keep its flat
+     * 4 GiB contract; the mapped guest allocation remains the usable range. */
+    if (!ldt_set(0, (unsigned)base, FLAT_LIMIT_PAGES, 1)) return 0;
+    if (!ldt_set(1, (unsigned)base, FLAT_LIMIT_PAGES, 0)) return 0;
     g_code_sel = (uint16_t)((0u << 3) | 0x4u | 0x3u);  /* index 0, LDT, RPL 3   */
     g_data_sel = (uint16_t)((1u << 3) | 0x4u | 0x3u);  /* index 1, LDT, RPL 3   */
 
