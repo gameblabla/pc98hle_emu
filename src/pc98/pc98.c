@@ -452,6 +452,7 @@ static void pc98_gdc_reset_draw(PC98 *m){
 
 static void pc98_gdc_init(PC98 *m){
     m->gdc_cmd = 0;
+    m->gdc_mode1 = PC98_GDC_MODE1_BIOS;
     m->gdc_step = 0;
     m->gdc_param_wptr = 0;
     memset(m->gdc_param_tmp,0,sizeof(m->gdc_param_tmp));
@@ -2002,6 +2003,7 @@ u32 pc98_port_read(u16 port, u32 size){
     case 0x02: return m->pic_imr[0];
     case 0x08: return (m->pic_ocw3[1] & 0x01u) ? m->pic_isr[1] : m->pic_irr[1];
     case 0x0A: return m->pic_imr[1];
+    case 0x68: return m->gdc_mode1;
     case 0xA9: return pc98_cgrom_read_byte(m->cgrom_code, m->cgrom_line,
                                              m->cgrom_right_half);
     case 0xA8: return m->pal_index;
@@ -2097,12 +2099,22 @@ void pc98_port_write(u16 port, u32 value, u32 size){
         pc98_gdc_write_param(m, v);
         return;
     case 0x68:
-        /* PC-98 display-control command port.  This is not the graphics GDC
-           FIFO; the graphics FIFO is A0h/A2h.  Handle the common CRTC-like
-           mode toggles used around PC-98 text/graphics setup. */
-        if(v == 0x0E || v == 0x0F) pc98_scanout_render_to_current(m);
-        if(v == 0x0E) m->show_graphics = 0;
-        else if(v == 0x0F) m->show_graphics = 1;
+        /* NP2Kai decodes 0..15 as bit clear/set commands for GDC mode 1. */
+        if(v & 0xF0u){
+            return;
+        }
+        u8 mode_bit = (u8)(1u << ((v >> 1u) & 7u));
+        if(mode_bit & PC98_GDC_MODE1_GFX_BITS){
+            pc98_scanout_render_to_current(m);
+        }
+        if(v & 1u){
+            m->gdc_mode1 |= mode_bit;
+        } else {
+            m->gdc_mode1 &= (u8)~mode_bit;
+        }
+        if(mode_bit == PC98_GDC_MODE1_GRAPHICS){
+            m->show_graphics = (m->gdc_mode1 & mode_bit) != 0;
+        }
         return;
     case 0x6A:
         /* PC-98 GDC mode command port.  00/01 switch 16-colour analog mode.

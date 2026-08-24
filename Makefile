@@ -12,10 +12,15 @@ endif
 SRCS = src/main.c src/pc98/pc98.c src/pc98/cgrom.c src/pc98/hdi.c src/pc98/zx0.c src/pc98/render.c src/pc98/input.c src/cpu/i386.c src/cpu/fpu.c src/cpu/native_x86.c $(SDL_STUB_SRCS)
 OBJS = $(SRCS:.c=.o)
 TARGET = pc98_hle
+TEST_TARGET = tests/render_test
 all: $(TARGET)
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LIBS)
 clean:
-	rm -f $(OBJS) $(TARGET)
+	rm -f $(OBJS) $(TARGET) $(TEST_TARGET)
 run: $(TARGET)
 	./$(TARGET)
+test: $(TEST_TARGET)
+	./$(TEST_TARGET)
+$(TEST_TARGET): tests/render_test.c src/pc98/render.c src/host/sdl_stub.c
+	$(CC) $(CFLAGS) -DUSE_LOCAL_SDL_STUB -o $@ $^ -lm

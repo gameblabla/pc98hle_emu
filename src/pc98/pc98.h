@@ -21,6 +21,13 @@
 #define PC98_GFX_PLANE_STRIDE 0x8000u
 #define PC98_DOS_MEM_BLOCKS 128
 
+enum PC98GdcMode1 {
+    PC98_GDC_MODE1_GFX_BITS = 0x15,
+    PC98_GDC_MODE1_SKIPLINE = 0x10,
+    PC98_GDC_MODE1_GRAPHICS = 0x80,
+    PC98_GDC_MODE1_BIOS = 0x98,
+};
+
 typedef struct {
     CPUState cpu;
     u8 *mem;
@@ -118,6 +125,7 @@ typedef struct {
 
     /* Minimal uPD7220/GDC graphics-state subset for the PC-98 graphics GDC. */
     u8 gdc_cmd;
+    u8 gdc_mode1;
     u8 gdc_step;
     u8 gdc_param_tmp[16];
     u8 gdc_param_ram[16];
