@@ -44,6 +44,7 @@ typedef struct {
     int system_line_visible;
     int text_layer_visible;
     int analog_16;
+    int display_analog_16;
     u8 vramop;
     u8 grcg_mode;
     u8 grcg_tile_counter;

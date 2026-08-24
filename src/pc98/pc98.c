@@ -700,11 +700,22 @@ static void pc98_gdc_vectw(PC98 *m){
     }
 }
 
+enum GdcPramCommand {
+    GDC_PRAM_LOAD = 0x70,
+    GDC_PRAM_LOAD_LAST = 0x7F,
+    GDC_PRAM_PATTERN_START = 8,
+    GDC_PRAM_SIZE = 16,
+    GDC_PRAM_INDEX_MASK = 0x0F,
+};
+
 static void pc98_gdc_write_cmd(PC98 *m, u8 v){
     m->gdc_cmd = v;
     m->gdc_step = 0;
-    if(v >= 0x70 && v <= 0x77){ m->gdc_param_wptr = v & 0x07u; m->gdc_cmd = 0x70; return; }
-    if(v >= 0x78 && v <= 0x7F){ m->gdc_param_wptr = v & 0x07u; m->gdc_cmd = 0x78; return; }
+    if(v >= GDC_PRAM_LOAD && v <= GDC_PRAM_LOAD_LAST){
+        m->gdc_param_wptr = v & GDC_PRAM_INDEX_MASK;
+        m->gdc_cmd = GDC_PRAM_LOAD;
+        return;
+    }
     switch(v){
     case 0x00:
         /* Reset the drawing parser but do not forcibly blank the HLE graphics
@@ -775,17 +786,15 @@ static void pc98_gdc_write_param(PC98 *m, u8 v){
     case 0x4C:
         if(m->gdc_step < sizeof(m->gdc_param_tmp)){ m->gdc_param_tmp[m->gdc_step++] = v; pc98_gdc_vectw(m); }
         break;
-    case 0x70:
-        /* NP2Kai's command table gives 70h-77h a finite receive count from
-           the selected SCROLL byte through byte 15.  Do not wrap excess data
-           back onto byte zero. */
-        if(m->gdc_param_wptr < 16u)
-            m->gdc_param_ram[m->gdc_param_wptr++] = v;
-        break;
-    case 0x78:
-        /* TEXTW similarly ends at byte 7 rather than wrapping. */
-        if(m->gdc_param_wptr < 8u)
-            m->gdc_tx[m->gdc_param_wptr++] = v;
+    case GDC_PRAM_LOAD:
+        /* PRAM bytes 8-15 also form the graphics pattern register. */
+        if(m->gdc_param_wptr < GDC_PRAM_SIZE){
+            unsigned index = m->gdc_param_wptr++;
+            m->gdc_param_ram[index] = v;
+            if(index >= GDC_PRAM_PATTERN_START){
+                m->gdc_tx[index - GDC_PRAM_PATTERN_START] = v;
+            }
+        }
         break;
     default: m->gdc_step++; break;
     }
@@ -1175,6 +1184,7 @@ int pc98_init(PC98 *m, int scale){
     m->system_line_visible = 1;
     m->text_layer_visible = 1;
     m->analog_16 = 1;
+    m->display_analog_16 = 1;
     m->vramop = (1u << VOP_ANALOG);
     m->grcg_mode = 0;
     m->grcg_tile_counter = 0;
@@ -2059,6 +2069,7 @@ static void pc98_latch_gdc_display_now(PC98 *m){
     m->gdc_display_row_height = m->gdc_row_height ? m->gdc_row_height : 1u;
     m->gdc_display_doublescan = m->gdc_doublescan;
     m->display_page_latched = m->display_page & 1u;
+    m->display_analog_16 = m->analog_16;
     memcpy(m->gfx_display_vram, m->gfx_vram, sizeof(m->gfx_display_vram));
     memcpy(m->display_palette, m->palette, sizeof(m->display_palette));
 }

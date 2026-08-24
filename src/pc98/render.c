@@ -2,6 +2,11 @@
 #include <string.h>
 #include <stdlib.h>
 
+enum GraphicsColorMode {
+    GRAPHICS_DIGITAL,
+    GRAPHICS_ANALOG,
+};
+
 static const char *glyph5x7(unsigned ch){
     switch(ch){
     case 'A': return "01110""10001""10001""11111""10001""10001""10001";
@@ -52,138 +57,31 @@ static u32 rgb32(SDL_Surface *s, u8 r4,u8 g4,u8 b4){ return SDL_MapRGB(s->format
 static void putpx(PC98 *m,int x,int y,u32 c){ if(x<0||y<0||x>=PC98_GFX_W*m->scale||y>=PC98_GFX_H*m->scale)return; ((u32*)m->screen->pixels)[y*(m->screen->pitch/4)+x]=c; }
 static void rect(PC98*m,int x,int y,int w,int h,u32 c){ for(int yy=0;yy<h;yy++) for(int xx=0;xx<w;xx++) putpx(m,x+xx,y+yy,c); }
 
-enum {
-    PC98_CG_WIDTH = 320,
-    PC98_CG_HEIGHT = 200,
-    PC98_CG_LEFT = (PC98_GFX_W - PC98_CG_WIDTH) / 2,
-    PC98_CG_TOP = 96,
-};
-
-enum GraphicsLayout {
-    GRAPHICS_FULL,
-    GRAPHICS_CENTERED,
-};
-
-static unsigned graphics_partition_start(PC98 *m, unsigned part){
-    unsigned base = (part & 3u) * 4u;
-    unsigned sad = (unsigned)m->gdc_display_param_ram[base + 0]
-                 | ((unsigned)m->gdc_display_param_ram[base + 1] << 8)
-                 | (((unsigned)m->gdc_display_param_ram[base + 2] & 0x03u) << 16);
-    return sad & 0x3fffu;
-}
-
-static unsigned graphics_partition_lines(PC98 *m, unsigned part){
-    unsigned base = (part & 3u) * 4u;
-    unsigned n = ((unsigned)m->gdc_display_param_ram[base + 2] >> 4)
-               | (((unsigned)m->gdc_display_param_ram[base + 3] & 0x3fu) << 4);
-    return n ? n : 0x400u;
-}
-
-static unsigned graphics_partition_step(PC98 *m, unsigned part){
-    unsigned pitch = m->gdc_display_pitch ? m->gdc_display_pitch : 40u;
-    unsigned base = (part & 3u) * 4u;
-    int im = (m->gdc_display_param_ram[base + 3] & 0x40u) != 0;
-    /* NP2Kai makegrph.c converts SAD from words to bytes, then advances by
-       PITCH bytes when IM=1 and by PITCH*2 bytes when IM=0.  This renderer
-       keeps SAD in words, so the equivalent increments are PITCH/2 and
-       PITCH words respectively.  Do not force pitch 80 to IM=1 semantics. */
-    unsigned step = im ? (pitch >> 1u) : pitch;
-    return step ? step : 1u;
-}
-
-static int graphics_pram_active(PC98 *m){
-    for(unsigned i=0;i<16;i++) if(m->gdc_display_param_ram[i]) return 1;
-    return 0;
-}
-
-static enum GraphicsLayout graphics_layout(PC98 *m){
-    if(m->gdc_display_doublescan || m->gdc_display_row_height > 1u){
-        return GRAPHICS_FULL;
-    }
-
-    if(graphics_pram_active(m) &&
-       (graphics_partition_start(m, 0) != 0u ||
-        graphics_partition_lines(m, 0) < PC98_GFX_H)){
-        return GRAPHICS_CENTERED;
-    }
-
-    return GRAPHICS_FULL;
-}
-
-static unsigned graphics_row_start(unsigned sad, unsigned step_words){
-    if(!step_words){
-        return sad;
-    }
-
-    /* The centered viewport crops one logical row from the wider GDC scanline. */
-    return sad - sad % step_words;
-}
-
-static unsigned graphics_first_lines(unsigned lines, enum GraphicsLayout layout){
-    /* Hide the last pre-window raster instead of leaking a one-line sliver. */
-    if(layout == GRAPHICS_CENTERED && lines == PC98_CG_TOP + 1u){
-        return PC98_CG_TOP;
-    }
-
-    return lines;
-}
+static void render_graphics_line_state(PC98 *m, int y, u32 *dst,
+                                       const u8 pram[16], unsigned pitch,
+                                       unsigned active_words,
+                                       unsigned active_lines,
+                                       unsigned row_height,
+                                       enum GraphicsColorMode color_mode,
+                                       u8 page_no,
+                                       u8 vram[2][4][PC98_GFX_PLANE_STRIDE],
+                                       u8 pal[16][3]);
 
 static void render_graphics(PC98*m){
-    u8 (*page)[PC98_GFX_PLANE_STRIDE] = m->gfx_display_vram[m->display_page_latched & 1u];
-    unsigned pitch_words = m->gdc_display_pitch ? m->gdc_display_pitch : 40u;
-    enum GraphicsLayout layout = graphics_layout(m);
-    int use_pram = graphics_pram_active(m);
-    /* The uPD7220 active-display value is in 16-pixel words, while each
-       planar VRAM byte carries 8 pixels.  Convert words to bytes for scanout.
-       Treating the register as a byte count truncated normal 640-pixel modes
-       to 320 pixels whenever software programmed the canonical value 40. */
-    unsigned active_words = m->gdc_display_active_words ? m->gdc_display_active_words : 40u;
-    unsigned active_bytes = active_words * 2u;
-    if(active_bytes > 80u) active_bytes = 80u;
-    unsigned blocks = layout == GRAPHICS_CENTERED ? PC98_CG_WIDTH / 8u : active_bytes;
-    unsigned x_origin = layout == GRAPHICS_CENTERED ? PC98_CG_LEFT : 0u;
-    unsigned part = 0, part_line = 0;
-    unsigned sad = use_pram ? graphics_partition_start(m, part) : 0;
-    unsigned lines = use_pram ? graphics_partition_lines(m, part) : 0x400u;
-    lines = graphics_first_lines(lines, layout);
-    unsigned step_words = use_pram ? graphics_partition_step(m, part)
-                                   : pitch_words;
-
+    u32 row[PC98_GFX_W];
     for(int y=0;y<PC98_GFX_H;y++){
-        if(layout == GRAPHICS_CENTERED &&
-           ((unsigned)y < PC98_CG_TOP ||
-            (unsigned)y >= PC98_CG_TOP + PC98_CG_HEIGHT)){
-            continue;
-        }
-
-        unsigned gdc_y = (unsigned)y;
-        while(use_pram && gdc_y >= part_line + lines){
-            part_line += lines;
-            part = (part + 1u) & 3u;
-            sad = graphics_partition_start(m, part);
-            lines = graphics_partition_lines(m, part);
-            step_words = graphics_partition_step(m, part);
-            if(!lines) lines = 0x400u;
-        }
-        unsigned local_line = gdc_y - part_line;
-        unsigned row_height = m->gdc_display_row_height ? m->gdc_display_row_height : 1u;
-        unsigned source_line = local_line / row_height;
-        unsigned row_sad = layout == GRAPHICS_CENTERED
-                         ? graphics_row_start(sad, step_words) : sad;
-        for(unsigned xb=0; xb<blocks; xb++){
-            unsigned idx = (((row_sad + source_line * step_words) << 1) + xb) & (PC98_GFX_PLANE_STRIDE - 1u);
-            /* PC-9801 graphics VRAM is planar: blue, red, green, intensity. */
-            u8 p0=page[0][idx];
-            u8 p1=page[1][idx];
-            u8 p2=page[2][idx];
-            u8 p3=page[3][idx];
-            for(int b=0;b<8;b++){
-                int bit=7-b;
-                u8 ci=((p0>>bit)&1)|(((p1>>bit)&1)<<1)|(((p2>>bit)&1)<<2)|(((p3>>bit)&1)<<3);
-                u32 c=rgb32(m->screen,m->display_palette[ci][0],m->display_palette[ci][1],m->display_palette[ci][2]);
-                unsigned x = x_origin + xb*8u + (unsigned)b;
-                rect(m,(int)(x*m->scale),y*m->scale,m->scale,m->scale,c);
-            }
+        render_graphics_line_state(m, y, row, m->gdc_display_param_ram,
+                                   m->gdc_display_pitch,
+                                   m->gdc_display_active_words,
+                                   m->gdc_display_active_lines,
+                                   m->gdc_display_row_height,
+                                   m->display_analog_16 ? GRAPHICS_ANALOG
+                                                        : GRAPHICS_DIGITAL,
+                                   m->display_page_latched,
+                                   m->gfx_display_vram,
+                                   m->display_palette);
+        for(int x=0;x<PC98_GFX_W;x++){
+            rect(m,x*m->scale,y*m->scale,m->scale,m->scale,row[x]);
         }
     }
 }
@@ -216,21 +114,6 @@ static int graphics_pram_active_from(const u8 pram[16]){
     return 0;
 }
 
-static enum GraphicsLayout graphics_layout_from(const u8 pram[16],
-                                                unsigned row_height){
-    if(row_height > 1u){
-        return GRAPHICS_FULL;
-    }
-
-    if(graphics_pram_active_from(pram) &&
-       (graphics_partition_start_from(pram, 0) != 0u ||
-        graphics_partition_lines_from(pram, 0) < PC98_GFX_H)){
-        return GRAPHICS_CENTERED;
-    }
-
-    return GRAPHICS_FULL;
-}
-
 static int graphics_pram_full_width_window_from(const u8 pram[16], unsigned pitch){
     (void)pitch;
     return graphics_partition_start_from(pram,0) == 0u && graphics_partition_lines_from(pram,0) >= 400u;
@@ -239,33 +122,31 @@ static int graphics_pram_full_width_window_from(const u8 pram[16], unsigned pitc
 static void render_graphics_line_state(PC98 *m, int y, u32 *dst,
                                        const u8 pram[16], unsigned pitch,
                                        unsigned active_words,
+                                       unsigned active_lines,
                                        unsigned row_height,
+                                       enum GraphicsColorMode color_mode,
                                        u8 page_no,
                                        u8 vram[2][4][PC98_GFX_PLANE_STRIDE],
                                        u8 pal[16][3]){
     for(unsigned x=0;x<PC98_GFX_W;x++) dst[x]=rgb32(m->screen,0,0,0);
     if(!m->show_graphics) return;
+    if(!active_lines){
+        active_lines = PC98_GFX_H;
+    }
+    if((unsigned)y >= active_lines){
+        return;
+    }
     u8 (*page)[PC98_GFX_PLANE_STRIDE] = vram[page_no & 1u];
     if(row_height == 0u) row_height = 1u;
-    enum GraphicsLayout layout = graphics_layout_from(pram, row_height);
     int use_pram = graphics_pram_active_from(pram);
     if(active_words == 0) active_words = 40u;
     unsigned active_bytes = active_words * 2u;
     if(active_bytes > 80u) active_bytes = 80u;
-    unsigned blocks = layout == GRAPHICS_CENTERED ? PC98_CG_WIDTH / 8u : active_bytes;
-    unsigned x_origin = layout == GRAPHICS_CENTERED ? PC98_CG_LEFT : 0u;
-
-    if(layout == GRAPHICS_CENTERED &&
-       ((unsigned)y < PC98_CG_TOP ||
-        (unsigned)y >= PC98_CG_TOP + PC98_CG_HEIGHT)){
-        return;
-    }
 
     unsigned gdc_y = (unsigned)y;
     unsigned part = 0, part_line = 0;
     unsigned sad = use_pram ? graphics_partition_start_from(pram, part) : 0u;
     unsigned lines = use_pram ? graphics_partition_lines_from(pram, part) : 0x400u;
-    lines = graphics_first_lines(lines, layout);
     unsigned step_words = use_pram ? graphics_partition_step_from(pram, pitch, part)
                                    : (pitch ? pitch : 40u);
     while(use_pram && gdc_y >= part_line + lines){
@@ -278,15 +159,14 @@ static void render_graphics_line_state(PC98 *m, int y, u32 *dst,
     }
     unsigned local_line = gdc_y - part_line;
     unsigned source_line = local_line / row_height;
-    unsigned row_sad = layout == GRAPHICS_CENTERED
-                     ? graphics_row_start(sad, step_words) : sad;
-    for(unsigned xb=0; xb<blocks; xb++){
-        unsigned idx = (((row_sad + source_line * step_words) << 1) + xb) & (PC98_GFX_PLANE_STRIDE - 1u);
-        u8 p0=page[0][idx], p1=page[1][idx], p2=page[2][idx], p3=page[3][idx];
+    for(unsigned xb=0; xb<active_bytes; xb++){
+        unsigned idx = (((sad + source_line * step_words) << 1) + xb) & (PC98_GFX_PLANE_STRIDE - 1u);
+        u8 p0=page[0][idx], p1=page[1][idx], p2=page[2][idx];
+        u8 p3=color_mode == GRAPHICS_ANALOG ? page[3][idx] : 0u;
         for(int b=0;b<8;b++){
             int bit=7-b;
             u8 ci=((p0>>bit)&1)|(((p1>>bit)&1)<<1)|(((p2>>bit)&1)<<2)|(((p3>>bit)&1)<<3);
-            unsigned x = x_origin + xb*8u + (unsigned)b;
+            unsigned x = xb*8u + (unsigned)b;
             if(x < PC98_GFX_W) dst[x]=rgb32(m->screen,pal[ci][0],pal[ci][1],pal[ci][2]);
         }
     }
@@ -344,7 +224,10 @@ void pc98_scanout_render_to_current(PC98 *m){
         render_graphics_line_state(m, m->scanout_lines_done, m->scanout_rgb[m->scanout_lines_done],
                                    m->gdc_param_ram, m->gdc_pitch ? m->gdc_pitch : 40u,
                                    m->gdc_active_display_words ? m->gdc_active_display_words : 80u,
+                                   m->gdc_active_display_lines,
                                    m->gdc_row_height ? m->gdc_row_height : 1u,
+                                   m->analog_16 ? GRAPHICS_ANALOG
+                                                : GRAPHICS_DIGITAL,
                                    m->display_page & 1u, m->gfx_vram, m->palette);
         m->scanout_lines_done++;
     }
@@ -356,7 +239,10 @@ void pc98_scanout_finish_frame(PC98 *m){
         render_graphics_line_state(m, m->scanout_lines_done, m->scanout_rgb[m->scanout_lines_done],
                                    m->gdc_param_ram, m->gdc_pitch ? m->gdc_pitch : 40u,
                                    m->gdc_active_display_words ? m->gdc_active_display_words : 80u,
+                                   m->gdc_active_display_lines,
                                    m->gdc_row_height ? m->gdc_row_height : 1u,
+                                   m->analog_16 ? GRAPHICS_ANALOG
+                                                : GRAPHICS_DIGITAL,
                                    m->display_page & 1u, m->gfx_vram, m->palette);
         m->scanout_lines_done++;
     }

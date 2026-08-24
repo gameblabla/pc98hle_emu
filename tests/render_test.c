@@ -11,8 +11,6 @@ enum {
     TEST_GREEN = 15,
     VIEW_LEFT = 160,
     VIEW_TOP = 96,
-    VIEW_WIDTH = 320,
-    VIEW_HEIGHT = 200,
     SECOND_SAD = 0x2030,
 };
 
@@ -115,7 +113,7 @@ static int test_mode1_history(void){
     return 1;
 }
 
-static int test_centered_width(void){
+static int test_partition_width(void){
     PC98 *m = new_machine();
     if(!m){
         return 1;
@@ -127,25 +125,69 @@ static int test_centered_width(void){
     pc98_render(m);
 
     u32 *pixels = m->screen->pixels;
-    u32 outside_left = pixels[VIEW_TOP * PC98_GFX_W + VIEW_LEFT - 1];
-    u32 inside_left = pixels[VIEW_TOP * PC98_GFX_W + VIEW_LEFT];
-    u32 inside_right = pixels[VIEW_TOP * PC98_GFX_W + VIEW_LEFT + VIEW_WIDTH - 1];
-    u32 outside_right = pixels[VIEW_TOP * PC98_GFX_W + VIEW_LEFT + VIEW_WIDTH];
-    u32 outside_top = pixels[(VIEW_TOP - 1) * PC98_GFX_W + VIEW_LEFT];
-    u32 outside_bottom = pixels[(VIEW_TOP + VIEW_HEIGHT) * PC98_GFX_W + VIEW_LEFT];
+    u32 top_left = pixels[0];
+    u32 top_right = pixels[PC98_GFX_W - 1];
     free(m);
     SDL_Quit();
 
-    if(!outside_left && inside_left && inside_right && !outside_right &&
-       !outside_top && !outside_bottom){
+    if(top_left && top_right){
         return 0;
     }
 
-    fprintf(stderr, "Centered scanout leaked outside its viewport\n");
+    fprintf(stderr, "Partition scanout was cropped to a viewport\n");
     return 1;
 }
 
-static int test_centered_boundary(void){
+static int test_active_lines(void){
+    PC98 *m = new_machine();
+    if(!m){
+        return 1;
+    }
+
+    m->gdc_display_pitch = 80;
+    m->gdc_display_active_lines = 200;
+    pc98_render(m);
+
+    u32 *pixels = m->screen->pixels;
+    u32 last_active = pixels[199 * PC98_GFX_W];
+    u32 first_blank = pixels[200 * PC98_GFX_W];
+    free(m);
+    SDL_Quit();
+
+    if(last_active && !first_blank){
+        return 0;
+    }
+
+    fprintf(stderr, "Graphics exceeded active display lines\n");
+    return 1;
+}
+
+static int test_digital_planes(void){
+    PC98 *m = new_machine();
+    if(!m){
+        return 1;
+    }
+
+    memset(m->gfx_display_vram[0][0], 0,
+           sizeof(m->gfx_display_vram[0][0]));
+    memset(m->gfx_display_vram[0][3], 0xff,
+           sizeof(m->gfx_display_vram[0][3]));
+    m->display_palette[8][0] = TEST_RED;
+    pc98_render(m);
+
+    u32 pixel = ((u32 *)m->screen->pixels)[0];
+    free(m);
+    SDL_Quit();
+
+    if(!pixel){
+        return 0;
+    }
+
+    fprintf(stderr, "Digital mode rendered the intensity plane\n");
+    return 1;
+}
+
+static int test_partition_boundary(void){
     PC98 *m = new_machine();
     if(!m){
         return 1;
@@ -166,16 +208,17 @@ static int test_centered_boundary(void){
     pc98_render(m);
 
     u32 *pixels = m->screen->pixels;
-    u32 actual = pixels[VIEW_TOP * PC98_GFX_W + VIEW_LEFT];
+    u32 before = pixels[96 * PC98_GFX_W];
+    u32 actual = pixels[97 * PC98_GFX_W];
     u32 expected = SDL_MapRGB(m->screen->format, 0, 0xff, 0);
     free(m);
     SDL_Quit();
 
-    if(actual == expected){
+    if(!before && actual == expected){
         return 0;
     }
 
-    fprintf(stderr, "Centered partition left a one-raster sliver\n");
+    fprintf(stderr, "Partition boundary moved from raster 97\n");
     return 1;
 }
 
@@ -192,9 +235,17 @@ int main(void){
         return 1;
     }
 
-    if(test_centered_width()){
+    if(test_partition_width()){
         return 1;
     }
 
-    return test_centered_boundary();
+    if(test_active_lines()){
+        return 1;
+    }
+
+    if(test_digital_planes()){
+        return 1;
+    }
+
+    return test_partition_boundary();
 }
