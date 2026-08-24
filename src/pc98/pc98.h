@@ -1,6 +1,11 @@
 #ifndef PC98_H
 #define PC98_H
 #include "types.h"
+
+/* PC-98 640x400 analogue timing: 24.83kHz horizontal over 440 rasters. */
+#define PC98_VSYNC_HZ 56.42
+#define PC98_FRAME_MS 18u
+
 #include "cpu/i386.h"
 #include <SDL/SDL.h>
 #include "pc98/hdi.h"
@@ -44,6 +49,7 @@ typedef struct {
     int esc_len;
     int cursor_visible;
     int system_line_visible;
+    u8 text_screen_mode;
     int text_layer_visible;
     int analog_16;
     int display_analog_16;

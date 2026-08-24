@@ -157,10 +157,17 @@ int main(int argc, char **argv){
        the guest which one, and titles program their display pitch from it.
        Variable Geo 2 expects the 2.5MHz default. */
     enum PC98GdcClock gdc_clock = PC98_GDC_CLOCK_2_5MHZ;
+    /* 16MHz is the slowest 386 PC-98 that runs VG2's opening without dropping
+       VSync frames; beyond it the title is display-locked and plays the same. */
+    double cpu_mhz = 16.0;
     for(int i=1;i<argc;i++){
         if(strcmp(argv[i],"--dump-bmp")==0 && i+1<argc) dump = argv[++i];
         else if(strcmp(argv[i],"--hdi")==0 && i+1<argc) hdi = argv[++i];
         else if(strcmp(argv[i],"--frames")==0 && i+1<argc) max_frames = (unsigned)strtoul(argv[++i],0,0);
+        else if(strcmp(argv[i],"--cpu-mhz")==0 && i+1<argc){
+            cpu_mhz = strtod(argv[++i],NULL);
+            if(!(cpu_mhz > 0.0)){ fprintf(stderr,"--cpu-mhz expects a positive clock in MHz\n"); return 1; }
+        }
         else if(strcmp(argv[i],"--gdc-clock")==0 && i+1<argc){
             const char *v = argv[++i];
             if(strcmp(v,"5")==0 || strcmp(v,"5.0")==0) gdc_clock = PC98_GDC_CLOCK_5MHZ;
@@ -174,6 +181,8 @@ int main(int argc, char **argv){
         hdi = guest;
         guest = NULL;
     }
+
+    double cpu_hz = cpu_mhz * 1000000.0;
 
     PC98 m; if(!pc98_init(&m,1)) return 1; SDL_EnableUNICODE(1);
     pc98_set_gdc_clock(&m, gdc_clock);
@@ -200,8 +209,15 @@ int main(int argc, char **argv){
     AutoKeyEvent autokey_events[128];
     unsigned autokey_event_count = parse_autokey_script(getenv("PC98_AUTOKEY_SCRIPT"),
                                                          autokey_events, 128);
+    /* One emulator frame is one PC-98 vertical period, so the cycles handed
+       to the CPU per frame set the emulated machine's clock.  Games that pace
+       themselves off VSync only look right when the CPU gets as many cycles
+       between retraces as real hardware does; VG2's opening needs a 386-class
+       machine before it stops dropping frames. */
+    unsigned insn_budget = (unsigned)(cpu_hz / PC98_VSYNC_HZ);
     const char *ib = getenv("PC98_INSN_BUDGET");
-    unsigned insn_budget = ib ? (unsigned)strtoul(ib,0,0) : 18000u;
+    if(ib) insn_budget = (unsigned)strtoul(ib,0,0);
+    if(!insn_budget) insn_budget = 1000u;
     int fast = getenv("PC98_FAST") != NULL;
     const char *re = getenv("PC98_RENDER_EVERY");
     unsigned render_every = re ? (unsigned)strtoul(re,0,0) : 1u;
@@ -263,7 +279,7 @@ int main(int argc, char **argv){
         if(!snapshot_saved && save_state && *save_state && frames >= save_state_frame){
             snapshot_saved=save_snapshot(&m,save_state);
         }
-        if(!fast) SDL_Delay(16);
+        if(!fast) SDL_Delay(PC98_FRAME_MS);
         frames++;
         /* HLT is an interrupt wait state, not process termination.  The next
            enabled CRTV IRQ wakes the CPU in pc98_raise_irq_vector(). */
