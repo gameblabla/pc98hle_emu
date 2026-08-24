@@ -33,9 +33,10 @@ The supplied NP2Kai source was consulted, especially `vram/makegrph.c`; NP2Kai w
   between retraces.  VG2's opening needs a 386-class machine; above about
   16MHz it is display-locked and plays identically, and higher values only
   shorten loading.
-- `--fm-driver` / `--no-fm-driver`: load `MIMIC.COM`, `FMP3.COM` and
-  `PCM4DRV.COM` from the mounted image as resident TSRs, the way `HDVG2.BAT`
-  does, and emulate the PC-9801-86 sound board they drive.  On by default:
+- `--fm-driver` / `--no-fm-driver`: load `FMP3.COM` and `PCM4DRV.COM` from the
+  mounted image as resident TSRs, the way `HDVG2.BAT` does, and emulate the
+  PC-9801-86 sound board they drive.  (`MIMIC.COM`, the third driver in that
+  batch file, wants DOS internals this HLE does not provide and is skipped.)  On by default:
   VG2's opening waits on FMP3's song clock, so with the HLE's INT D2h stubs
   instead its scene timing collapses (see below).
 - `--wav <file>`: record the emulated sound board to a WAV file.  Useful in

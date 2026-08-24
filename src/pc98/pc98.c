@@ -1894,7 +1894,12 @@ BOOL pc98_interrupt(CPUState *cpu, u8 vector){
             return pc98_terminate_program(m,cpu,al(cpu));
         }
         case 0x4c: return pc98_terminate_program(m,cpu,al(cpu));
-        default: fprintf(stderr,"DOS INT21h AH=%02X not implemented at %04X:%04X\n", ah(cpu), cpu->regs.cs,(u16)cpu->regs.eip); cpu->halted=true; return TRUE;
+        default:
+            fprintf(stderr,"DOS INT21h AH=%02X not implemented at %04X:%04X\n", ah(cpu), cpu->regs.cs,(u16)cpu->regs.eip);
+            /* A resident driver being installed gets an error back so it can
+               refuse to install; only the game itself is worth stopping for. */
+            if(m->dos_child_active){ set_ax(cpu,1); set_cf(cpu,1); return TRUE; }
+            cpu->halted=true; return TRUE;
         }
     case 0x16:
         if(ah(cpu)==0x00){ while(!m->last_key_ascii && m->running){ pc98_poll_input(m); SDL_Delay(5); } set_al(cpu,m->last_key_ascii); m->last_key_ascii=0; return TRUE; }
@@ -2681,9 +2686,12 @@ void pc98_render_audio(PC98 *m, s16 *out, unsigned frames){
 int pc98_load_sound_drivers(PC98 *m){
     if(!m->hdi_mounted) return 0;
     if(!m->resident_top) m->resident_top = 0x0050;
+    /* HDVG2.BAT also loads MIMIC, TGL's memory server, ahead of these.  It
+       wants DOS internals this HLE does not have (the list of lists from
+       INT 21h AH=52h) and, half-installed, takes the game's video with it;
+       FMP3 keeps time and plays without it. */
     static const struct { const char *path; const char *tail; } chain[] = {
-        { "VG2\\MIMIC.COM",   " -p"    },
-        { "VG2\\FMP3.COM",    " -2" },
+        { "VG2\\FMP3.COM",    " -2 -m" },
         { "VG2\\PCM4DRV.COM", ""       },
     };
     int loaded=0;
