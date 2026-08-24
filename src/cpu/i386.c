@@ -26,6 +26,7 @@ static BOOL env_switch(const char *name, int *cache) {
 #define GET_OF(cpu) (((cpu)->regs.eflags & EFLAGS_OF) != 0)
 #define GET_PF(cpu) (((cpu)->regs.eflags & EFLAGS_PF) != 0)
 #define GET_DF(cpu) (((cpu)->regs.eflags & EFLAGS_DF) != 0)
+#define GET_AF(cpu) (((cpu)->regs.eflags & EFLAGS_AF) != 0)
 
 enum {
     INT_OVERFLOW_VECTOR = 4,
@@ -35,6 +36,7 @@ enum {
 #define SET_ZF(cpu, v) do { (cpu)->regs.eflags = ((cpu)->regs.eflags & ~EFLAGS_ZF) | ((v) ? EFLAGS_ZF : 0); } while(0)
 #define SET_SF(cpu, v) do { (cpu)->regs.eflags = ((cpu)->regs.eflags & ~EFLAGS_SF) | ((v) ? EFLAGS_SF : 0); } while(0)
 #define SET_OF(cpu, v) do { (cpu)->regs.eflags = ((cpu)->regs.eflags & ~EFLAGS_OF) | ((v) ? EFLAGS_OF : 0); } while(0)
+#define SET_AF(cpu, v) do { (cpu)->regs.eflags = ((cpu)->regs.eflags & ~EFLAGS_AF) | ((v) ? EFLAGS_AF : 0); } while(0)
 #define SET_PF(cpu, v) do { \
     u8 b = (u8)((v) & 0xFF); \
     b ^= b >> 4; b ^= b >> 2; b ^= b >> 1; \
@@ -1802,6 +1804,67 @@ static void execute_instruction(CPUState* cpu) {
             u8 alv = (u8)((((cpu->regs.eax >> 8) & 0xffu) * base + (cpu->regs.eax & 0xffu)) & 0xffu);
             cpu->regs.eax = (cpu->regs.eax & 0xFFFF0000u) | alv;
             SET_ZF(cpu, alv == 0); SET_SF(cpu, (alv & 0x80u) != 0); SET_PF(cpu, alv);
+            break;
+        }
+
+        case 0x37: { /* AAA */
+            if ((get_al(cpu) & 0x0Fu) > 9 || GET_AF(cpu)) {
+                set_al(cpu, (u8)(get_al(cpu) + 6));
+                cpu->regs.eax = (cpu->regs.eax & 0xFFFF00FFu) | ((u32)(u8)(((cpu->regs.eax >> 8) & 0xFFu) + 1) << 8);
+                SET_AF(cpu, 1); SET_CF(cpu, 1);
+            } else {
+                SET_AF(cpu, 0); SET_CF(cpu, 0);
+            }
+            set_al(cpu, (u8)(get_al(cpu) & 0x0Fu));
+            SET_ZF(cpu, get_al(cpu) == 0); SET_SF(cpu, (get_al(cpu) & 0x80u) != 0); SET_PF(cpu, get_al(cpu));
+            break;
+        }
+        case 0x3F: { /* AAS */
+            if ((get_al(cpu) & 0x0Fu) > 9 || GET_AF(cpu)) {
+                set_al(cpu, (u8)(get_al(cpu) - 6));
+                cpu->regs.eax = (cpu->regs.eax & 0xFFFF00FFu) | ((u32)(u8)(((cpu->regs.eax >> 8) & 0xFFu) - 1) << 8);
+                SET_AF(cpu, 1); SET_CF(cpu, 1);
+            } else {
+                SET_AF(cpu, 0); SET_CF(cpu, 0);
+            }
+            set_al(cpu, (u8)(get_al(cpu) & 0x0Fu));
+            SET_ZF(cpu, get_al(cpu) == 0); SET_SF(cpu, (get_al(cpu) & 0x80u) != 0); SET_PF(cpu, get_al(cpu));
+            break;
+        }
+        case 0x27: { /* DAA */
+            u8 old_al = get_al(cpu);
+            bool old_cf = GET_CF(cpu);
+            SET_CF(cpu, 0);
+            if ((old_al & 0x0Fu) > 9 || GET_AF(cpu)) {
+                set_al(cpu, (u8)(old_al + 6));
+                SET_CF(cpu, old_cf || (old_al + 6) > 0xFF);
+                SET_AF(cpu, 1);
+            } else {
+                SET_AF(cpu, 0);
+            }
+            if (old_al > 0x99u || old_cf) {
+                set_al(cpu, (u8)(get_al(cpu) + 0x60u));
+                SET_CF(cpu, 1);
+            }
+            SET_ZF(cpu, get_al(cpu) == 0); SET_SF(cpu, (get_al(cpu) & 0x80u) != 0); SET_PF(cpu, get_al(cpu));
+            break;
+        }
+        case 0x2F: { /* DAS */
+            u8 old_al = get_al(cpu);
+            bool old_cf = GET_CF(cpu);
+            SET_CF(cpu, 0);
+            if ((old_al & 0x0Fu) > 9 || GET_AF(cpu)) {
+                set_al(cpu, (u8)(old_al - 6));
+                SET_CF(cpu, old_cf || old_al < 6);
+                SET_AF(cpu, 1);
+            } else {
+                SET_AF(cpu, 0);
+            }
+            if (old_al > 0x99u || old_cf) {
+                set_al(cpu, (u8)(get_al(cpu) - 0x60u));
+                SET_CF(cpu, 1);
+            }
+            SET_ZF(cpu, get_al(cpu) == 0); SET_SF(cpu, (get_al(cpu) & 0x80u) != 0); SET_PF(cpu, get_al(cpu));
             break;
         }
 
