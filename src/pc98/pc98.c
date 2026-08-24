@@ -2680,7 +2680,6 @@ void pc98_render_audio(PC98 *m, s16 *out, unsigned frames){
 
 int pc98_load_sound_drivers(PC98 *m){
     if(!m->hdi_mounted) return 0;
-    m->sound_enabled = 1;
     if(!m->resident_top) m->resident_top = 0x0050;
     static const struct { const char *path; const char *tail; } chain[] = {
         { "VG2\\MIMIC.COM",   " -p"    },
@@ -2690,6 +2689,8 @@ int pc98_load_sound_drivers(PC98 *m){
     int loaded=0;
     for(unsigned i=0;i<sizeof(chain)/sizeof(chain[0]);i++)
         if(pc98_load_resident_driver(m, chain[i].path, chain[i].tail)) loaded++;
+    /* Only claim the sound board once something is there to drive it. */
+    if(loaded) m->sound_enabled = 1;
     fprintf(stderr,"resident drivers: %d loaded, free memory starts at %04X\n",
             loaded, m->resident_top);
     return loaded;

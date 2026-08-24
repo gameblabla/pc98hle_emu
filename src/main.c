@@ -232,8 +232,10 @@ int main(int argc, char **argv){
     /* 16MHz is the slowest 386 PC-98 that runs VG2's opening without dropping
        VSync frames; beyond it the title is display-locked and plays the same. */
     double cpu_mhz = 16.0;
-    /* Load VG2's real FMP3/MIMIC/PCM4DRV TSRs instead of stubbing INT D2h. */
-    int fm_driver = 0;
+    /* Load VG2's real FMP3/MIMIC/PCM4DRV TSRs instead of stubbing INT D2h.
+       The opening's scene timing comes out of FMP3's song clock, so this is
+       on by default; --no-fm-driver falls back to the HLE stubs. */
+    int fm_driver = 1;
     for(int i=1;i<argc;i++){
         if(strcmp(argv[i],"--dump-bmp")==0 && i+1<argc) dump = argv[++i];
         else if(strcmp(argv[i],"--hdi")==0 && i+1<argc) hdi = argv[++i];
