@@ -13,6 +13,29 @@
 
 static PC98 *g_machine;
 
+/* Files are handed around as bare HDIFile pointers, so recover which mounted
+   image a file came from by looking at which file table it lives in. */
+static HDI *hdi_owner(PC98 *m, const HDIFile *f){
+    if(m->hdib_mounted && f >= m->hdib.files && f < m->hdib.files + HDI_MAX_FILES)
+        return &m->hdib;
+    return &m->hdi;
+}
+
+/* Resolve a DOS path across both drives: an explicit B: goes to the second
+   image, anything else tries A: first and falls back to B:. */
+static HDIFile *hdi_find_any(PC98 *m, const char *path){
+    HDIFile *f;
+    int b_first = (path[0] && path[1]==':' && toupper((unsigned char)path[0])=='B');
+    if(b_first){
+        if(m->hdib_mounted && (f=hdi_find(&m->hdib,path))) return f;
+        if(m->hdi_mounted && (f=hdi_find(&m->hdi,path))) return f;
+        return NULL;
+    }
+    if(m->hdi_mounted && (f=hdi_find(&m->hdi,path))) return f;
+    if(m->hdib_mounted && (f=hdi_find(&m->hdib,path))) return f;
+    return NULL;
+}
+
 enum {
     PC98_INT_STUB_SEG = 0xF000,
     PC98_INT_STUB_OFF = 0x0100,
@@ -2122,9 +2145,9 @@ BOOL pc98_interrupt(CPUState *cpu, u8 vector){
             set_cf(cpu,1);
             return TRUE;
         case 0x62: cpu->regs.ebx=(cpu->regs.ebx&0xffff0000u)|m->dos_psp; set_cf(cpu,0); return TRUE;
-        case 0x3d: { char p[HDI_MAX_PATH]; dos_path_from_guest(m,p,sizeof(p),get_ds(cpu),get_dx(cpu)); HDIFile*f=m->hdi_mounted?hdi_find(&m->hdi,p):NULL; int h=f?alloc_handle(m,f):-1; if(h<0){set_ax(cpu,2);set_cf(cpu,1);} else {set_ax(cpu,(u16)h);set_cf(cpu,0); fprintf(stderr,"DOS open %s -> %d\n",p,h);} return TRUE; }
+        case 0x3d: { char p[HDI_MAX_PATH]; dos_path_from_guest(m,p,sizeof(p),get_ds(cpu),get_dx(cpu)); HDIFile*f=hdi_find_any(m,p); int h=f?alloc_handle(m,f):-1; if(h<0){set_ax(cpu,2);set_cf(cpu,1);} else {set_ax(cpu,(u16)h);set_cf(cpu,0); fprintf(stderr,"DOS open %s -> %d\n",p,h);} return TRUE; }
         case 0x3e: { int h=get_bx(cpu); if(h>=5&&h<16)m->dos_handles[h].used=0; set_cf(cpu,0); return TRUE; }
-        case 0x3f: { int h=get_bx(cpu); u16 cnt=get_cx(cpu); u32 dst=phys(get_ds(cpu),get_dx(cpu)); if(h>=0&&h<16&&m->dos_handles[h].used){ HDIFile*f=m->dos_handles[h].file; u32 rem=f->size-m->dos_handles[h].pos; if(cnt>rem)cnt=(u16)rem; if(dst+cnt>PC98_MEM_SIZE) cnt=(u16)(PC98_MEM_SIZE-dst); int got=hdi_read_file(&m->hdi,f,m->dos_handles[h].pos,m->mem+dst,cnt); if(got<0){set_ax(cpu,5);set_cf(cpu,1);} else {m->dos_handles[h].pos+=(u32)got; set_ax(cpu,(u16)got); set_cf(cpu,0);} } else {set_ax(cpu,6);set_cf(cpu,1);} return TRUE; }
+        case 0x3f: { int h=get_bx(cpu); u16 cnt=get_cx(cpu); u32 dst=phys(get_ds(cpu),get_dx(cpu)); if(h>=0&&h<16&&m->dos_handles[h].used){ HDIFile*f=m->dos_handles[h].file; u32 rem=f->size-m->dos_handles[h].pos; if(cnt>rem)cnt=(u16)rem; if(dst+cnt>PC98_MEM_SIZE) cnt=(u16)(PC98_MEM_SIZE-dst); int got=hdi_read_file(hdi_owner(m,f),f,m->dos_handles[h].pos,m->mem+dst,cnt); if(got<0){set_ax(cpu,5);set_cf(cpu,1);} else {m->dos_handles[h].pos+=(u32)got; set_ax(cpu,(u16)got); set_cf(cpu,0);} } else {set_ax(cpu,6);set_cf(cpu,1);} return TRUE; }
         case 0x40: {
             int handle=get_bx(cpu);
             u16 count=get_cx(cpu);
@@ -2202,9 +2225,9 @@ BOOL pc98_interrupt(CPUState *cpu, u8 vector){
                 fprintf(stderr,"DOS exec %s tail=%s\n",resolved,tail);
             }
 
-            HDIFile *file=m->hdi_mounted?hdi_find(&m->hdi,resolved):NULL;
+            HDIFile *file=hdi_find_any(m,resolved);
             u8 signature[2]={0};
-            int is_com=file && hdi_read_file(&m->hdi,file,0,signature,sizeof(signature))==sizeof(signature) &&
+            int is_com=file && hdi_read_file(hdi_owner(m,file),file,0,signature,sizeof(signature))==sizeof(signature) &&
                 !((signature[0]=='M' && signature[1]=='Z') ||
                   (signature[0]=='Z' && signature[1]=='M'));
             if(is_com && exec_com_child(m,file,cpu)){
@@ -2876,7 +2899,7 @@ static void resolve_exec_name(PC98*m,const char*in,char*out,size_t cap){
     }
 
     strncat(out,".COM",cap-strlen(out)-1);
-    if(m->hdi_mounted && hdi_find(&m->hdi,out)){
+    if(hdi_find_any(m,out)){
         return;
     }
 
@@ -2947,9 +2970,11 @@ static int pc98_mount_host_dir_for_program(PC98*m,const char*program_path){
 
 int pc98_mount_hdi(PC98*m,const char*path){ if(m->hdi_mounted) hdi_unmount(&m->hdi); if(!hdi_mount(&m->hdi,path)) return 0; m->hdi_mounted=1; m->hdi_from_host=0; m->sound_enabled=1; m->cwd[0]=0; hdi_list(&m->hdi); return 1; }
 
+int pc98_mount_hdi_b(PC98*m,const char*path){ if(m->hdib_mounted) hdi_unmount(&m->hdib); if(!hdi_mount(&m->hdib,path)) return 0; m->hdib_mounted=1; hdi_list(&m->hdib); return 1; }
+
 static int load_hdi_program_file(PC98*m,const char*name,HDIFile*f){
     u8 *buf=NULL; u32 len=0;
-    if(!hdi_read_file_all(&m->hdi,f,&buf,&len)) return 0;
+    if(!hdi_read_file_all(hdi_owner(m,f),f,&buf,&len)) return 0;
     int ok=pc98_load_program_bytes(m,name,buf,len);
     free(buf);
     if(ok) set_asset_dir(m,name);
@@ -2993,10 +3018,10 @@ static void pc98_setup_com_psp(PC98 *m, u16 psp_seg, u16 top_seg, const char *ta
 }
 
 static u16 run_com_child(PC98 *m, const char *path, const char *tail){
-    HDIFile *f = m->hdi_mounted ? hdi_find(&m->hdi, path) : NULL;
+    HDIFile *f = hdi_find_any(m, path);
     if(!f){ return 0; }
     u8 *buf=NULL; u32 len=0;
-    if(!hdi_read_file_all(&m->hdi,f,&buf,&len)){ return 0; }
+    if(!hdi_read_file_all(hdi_owner(m,f),f,&buf,&len)){ return 0; }
 
     u16 psp_seg = m->resident_top;
     u32 base = phys(psp_seg,0x100);

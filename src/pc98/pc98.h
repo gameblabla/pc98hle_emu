@@ -159,6 +159,10 @@ typedef struct {
     u64 mouse_next_irq_cycle;
     HDI hdi;
     int hdi_mounted;
+    /* Second floppy drive (B:).  Multi-disk titles look for their overlays
+       there once the boot disk has started them. */
+    HDI hdib;
+    int hdib_mounted;
     int hdi_from_host;
     char cwd[HDI_MAX_PATH];
     struct { HDIFile *file; u32 pos; int used; } dos_handles[16];
@@ -276,6 +280,7 @@ int pc98_init(PC98 *m, int scale);
 void pc98_set_gdc_clock(PC98 *m, enum PC98GdcClock clock);
 void pc98_destroy(PC98 *m);
 int pc98_mount_hdi(PC98 *m, const char *path);
+int pc98_mount_hdi_b(PC98 *m, const char *path);
 int pc98_boot_hdi(PC98 *m);
 void pc98_set_cpu_hz(PC98 *m, double hz);
 int pc98_load_sf2(PC98 *m, const char *path);
