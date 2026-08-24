@@ -1,6 +1,9 @@
 #ifndef PC98_OPNA_H
 #define PC98_OPNA_H
 #include "types.h"
+#include <sound/adpcm.h>
+#include <sound/opngen.h>
+#include <sound/rhythm.h>
 
 /* YM2608 (OPNA) as fitted to the PC-9801-86 sound board.
  *
@@ -18,27 +21,7 @@
  */
 
 #define PC98_OPNA_CLOCK   7987200.0   /* master clock of the -86 board */
-#define PC98_OPNA_FM_CH   6
 #define PC98_OPNA_SSG_CH  3
-
-typedef struct PC98OpnaSlot {
-    u8  dt, mul, tl, ks, ar, dr, sr, sl, rr, ssg_eg;
-    u32 phase;
-    u32 phase_inc;
-    int eg_state;       /* 0 attack, 1 decay, 2 sustain, 3 release, 4 off */
-    int eg_level;       /* 0 (loud) .. 1023 (silent), in 1/8 dB units */
-    s32 out1, out2;     /* feedback history for operator 1 */
-} PC98OpnaSlot;
-
-typedef struct PC98OpnaChannel {
-    PC98OpnaSlot slot[4];
-    u16 fnum;
-    u8  block;
-    u8  algorithm;
-    u8  feedback;
-    u8  pan;            /* bit 7 left, bit 6 right */
-    u8  keyon;
-} PC98OpnaChannel;
 
 typedef struct PC98OpnaSsg {
     u16 period;
@@ -53,7 +36,6 @@ typedef struct PC98Opna {
     u8  addr[2];
     u8  status;          /* bit 0 timer A, bit 1 timer B */
     u8  irq_line;        /* IRQ 12 requested and not yet acknowledged */
-    u8  adpcm_mask;      /* bank 1 register 10h, as read back through 18Ch */
     u8  timer_ctrl;      /* register 27h */
     u16 timer_a_count;   /* NA, 10 bits */
     u8  timer_b_count;   /* NB, 8 bits */
@@ -63,7 +45,9 @@ typedef struct PC98Opna {
     int timer_b_running;
     double cpu_hz;
 
-    PC98OpnaChannel fm[PC98_OPNA_FM_CH];
+    _OPNGEN fm;
+    _ADPCM adpcm;
+    NP2Rhythm rhythm;
     PC98OpnaSsg ssg[PC98_OPNA_SSG_CH];
     u8  ssg_noise_period;
     u8  ssg_mixer;
@@ -72,10 +56,6 @@ typedef struct PC98Opna {
     u8  ssg_noise_level;
 
     unsigned sample_rate;
-    double fm_step;      /* OPNA FM sample steps per output sample */
-    double fm_frac;
-    double ssg_step;
-    double ssg_frac;
 } PC98Opna;
 
 void pc98_opna_reset(PC98Opna *o);

@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
+#include <string.h>
 
 static int failures = 0;
 
@@ -88,9 +89,102 @@ static void test_fm_tone(void){
     free(buf);
 }
 
+static void setup_latch_tone(PC98Opna *o){
+    pc98_opna_reset(o);
+    pc98_opna_set_clocks(o, 16000000.0, 44100);
+    write_reg(o, 0, 0xB0, 0x07, 0);
+    write_reg(o, 0, 0xB4, 0xC0, 0);
+    for(unsigned slot = 0; slot < 4; slot++){
+        write_reg(o, 0, (u8)(0x30 + slot * 4), 0x01, 0);
+        write_reg(o, 0, (u8)(0x40 + slot * 4), 0x00, 0);
+        write_reg(o, 0, (u8)(0x50 + slot * 4), 0x1F, 0);
+    }
+    write_reg(o, 0, 0xA4, 0x22, 0);
+    write_reg(o, 0, 0xA0, 0x69, 0);
+    write_reg(o, 0, 0x28, 0xF0, 0);
+}
+
+static void test_fnum_latch(void){
+    PC98Opna base;
+    PC98Opna changed;
+    enum { TEST_FRAMES = 64 };
+    s16 base_buf[TEST_FRAMES * 2];
+    s16 changed_buf[TEST_FRAMES * 2];
+
+    setup_latch_tone(&base);
+    setup_latch_tone(&changed);
+
+    /* A4h is a latch. Pitch changes only when A0h commits both bytes. */
+    write_reg(&changed, 0, 0xA4, 0x3F, 0);
+    pc98_opna_render(&base, base_buf, TEST_FRAMES);
+    pc98_opna_render(&changed, changed_buf, TEST_FRAMES);
+
+    check(memcmp(base_buf, changed_buf, sizeof(base_buf)) == 0,
+          "FM high frequency latch changes pitch early");
+}
+
+static int sample_peak(const s16 *buf, unsigned frames){
+    int peak = 0;
+
+    for(unsigned i = 0; i < frames * 2u; i++){
+        int value = abs(buf[i]);
+        if(value > peak){
+            peak = value;
+        }
+    }
+
+    return peak;
+}
+
+static void test_adpcm(void){
+    PC98Opna o;
+    enum { TEST_FRAMES = 2048 };
+    s16 buf[TEST_FRAMES * 2];
+    static const u8 data[] = {0x77, 0x77, 0x77, 0xFF};
+
+    pc98_opna_reset(&o);
+    write_reg(&o, 1, 0x01, 0xC0, 0);
+    write_reg(&o, 1, 0x02, 0x00, 0);
+    write_reg(&o, 1, 0x03, 0x00, 0);
+    write_reg(&o, 1, 0x04, 0x00, 0);
+    write_reg(&o, 1, 0x05, 0x00, 0);
+    write_reg(&o, 1, 0x09, 0xFF, 0);
+    write_reg(&o, 1, 0x0A, 0xFF, 0);
+    write_reg(&o, 1, 0x0B, 0xFF, 0);
+    write_reg(&o, 1, 0x00, 0x60, 0);
+    for(unsigned i = 0; i < sizeof(data); i++){
+        write_reg(&o, 1, 0x08, data[i], 0);
+    }
+    write_reg(&o, 1, 0x00, 0x80, 0);
+    memset(buf, 0, sizeof(buf));
+    pc98_opna_render(&o, buf, TEST_FRAMES);
+
+    check(sample_peak(buf, TEST_FRAMES) > 100,
+          "ADPCM-B playback is silent");
+}
+
+static void test_rhythm(void){
+    PC98Opna o;
+    enum { TEST_FRAMES = 2048 };
+    s16 buf[TEST_FRAMES * 2];
+
+    pc98_opna_reset(&o);
+    write_reg(&o, 0, 0x11, 0x00, 0);
+    write_reg(&o, 0, 0x18, 0xC0, 0);
+    write_reg(&o, 0, 0x10, 0x01, 0);
+    memset(buf, 0, sizeof(buf));
+    pc98_opna_render(&o, buf, TEST_FRAMES);
+
+    check(sample_peak(buf, TEST_FRAMES) > 100,
+          "OPNA rhythm playback is silent");
+}
+
 int main(void){
     test_timers();
     test_fm_tone();
+    test_fnum_latch();
+    test_adpcm();
+    test_rhythm();
     if(failures){ fprintf(stderr,"%d opna check(s) failed\n", failures); return 1; }
     printf("opna_test: ok\n");
     return 0;

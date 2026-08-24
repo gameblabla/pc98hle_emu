@@ -10,6 +10,7 @@
 #include "pc98/hdi.h"
 #include "pc98/text.h"
 #include "pc98/opna.h"
+#include "pc98/midi.h"
 
 /* 32 MiB flat address space.  The original PC-98 real-mode games only touch
    the low 1 MiB, but DJGPP/go32 protected-mode programs (e.g. the PC-9821
@@ -27,6 +28,7 @@
 #define PC98_GFX_PLANE_BYTES ((PC98_GFX_W/8) * PC98_GFX_H)
 #define PC98_GFX_PLANE_STRIDE 0x8000u
 #define PC98_DOS_MEM_BLOCKS 128
+#define PC98_KEY_GROUP_COUNT 15
 
 enum PC98GdcMode1 {
     PC98_GDC_MODE1_GFX_BITS = 0x15,
@@ -56,6 +58,7 @@ typedef struct {
     /* PC-9801-86 sound board.  cpu_hz lets the OPNA convert its master-clock
        timer periods into the emulator's CPU cycle base. */
     PC98Opna opna;
+    PC98Midi *midi;
     double cpu_hz;
     int sound_enabled;
     int fm_irq_in_service;
@@ -135,8 +138,29 @@ typedef struct {
     u16 cgrom_code;
     u8 cgrom_line;
     u8 cgrom_right_half;
-    u8 key_groups[10];
+    u8 key_groups[PC98_KEY_GROUP_COUNT];
     u8 last_key_ascii;
+    u8 key_uart_data;
+    u8 key_uart_mode;
+    u8 key_uart_cmd;
+    u8 key_uart_ready;
+    u8 key_uart_mode_pending;
+    u8 key_queue[32];
+    u8 key_queue_read;
+    u8 key_queue_write;
+    u8 host_caps_down;
+    u8 host_kana_down;
+    i32 mouse_x;
+    i32 mouse_y;
+    i8 mouse_latch_x;
+    i8 mouse_latch_y;
+    u8 mouse_buttons;
+    u8 mouse_port_a;
+    u8 mouse_port_b;
+    u8 mouse_port_c;
+    u8 mouse_mode;
+    u8 mouse_rate;
+    u64 mouse_next_irq_cycle;
     HDI hdi;
     int hdi_mounted;
     int hdi_from_host;
@@ -241,6 +265,17 @@ enum PC98GdcClock {
     PC98_GDC_CLOCK_5MHZ,
 };
 
+enum PC98KeyState {
+    PC98_KEY_UP,
+    PC98_KEY_DOWN,
+};
+
+enum PC98MouseButton {
+    PC98_MOUSE_LEFT,
+    PC98_MOUSE_MIDDLE,
+    PC98_MOUSE_RIGHT,
+};
+
 int pc98_init(PC98 *m, int scale);
 void pc98_set_gdc_clock(PC98 *m, enum PC98GdcClock clock);
 void pc98_destroy(PC98 *m);
@@ -258,8 +293,9 @@ int pc98_load_sound_drivers(PC98 *m);
 #define PC98_SOUND_MODE_OFF    5
 void pc98_set_sound_mode(PC98 *m, int mode);
 void pc98_set_cpu_hz(PC98 *m, double hz);
+int pc98_load_sf2(PC98 *m, const char *path);
 void pc98_set_audio_rate(PC98 *m, unsigned rate);
-/* Fill `frames` interleaved stereo samples from the OPNA. */
+/* Fill `frames` interleaved stereo samples from the sound devices. */
 void pc98_render_audio(PC98 *m, s16 *out, unsigned frames);
 int pc98_load_program(PC98 *m, const char *path);
 int pc98_load_djgpp(PC98 *m, const char *path);
@@ -274,7 +310,14 @@ void pc98_boot_game_title(PC98 *m);
 int pc98_load_zx0_picture(PC98 *m, const char *name);
 void pc98_run_frame(PC98 *m, unsigned insn_budget);
 void pc98_poll_input(PC98 *m);
-void pc98_set_keycode(PC98 *m, u8 keycode, int down);
+void pc98_set_keycode(PC98 *m, u8 keycode, enum PC98KeyState state);
+void pc98_key_event(PC98 *m, u8 keycode, enum PC98KeyState state);
+void pc98_mouse_move(PC98 *m, int x, int y);
+void pc98_mouse_button(PC98 *m, enum PC98MouseButton button,
+                       enum PC98KeyState state);
+void pc98_input_reset(PC98 *m);
+int pc98_input_port_read(PC98 *m, u16 port, u8 *value);
+int pc98_input_port_write(PC98 *m, u16 port, u8 value);
 void pc98_render(PC98 *m);
 void pc98_scanout_begin_frame(PC98 *m);
 void pc98_scanout_render_to_current(PC98 *m);

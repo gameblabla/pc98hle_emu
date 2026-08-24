@@ -92,6 +92,8 @@ enum {
     FT_PIXEL_MODE_GRAY = 2
 };
 
+static const char DEFAULT_FONT_PATH[] = "98font.ttf";
+
 static struct {
     int attempted;
     int ready;
@@ -197,6 +199,9 @@ static void cg_init(void) {
     cg.eucjp_to_u32 = iconv_open("UTF-32LE", "EUC-JP");
 
     const char *requested = getenv("PC98_FONT_PATH");
+    if(!requested || !*requested){
+        requested = DEFAULT_FONT_PATH;
+    }
     if (open_face_path(requested)) { cg.ready = 1; return; }
     static const char *paths[] = {
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",

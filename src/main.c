@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <ctype.h>
 
+static const char DEFAULT_SF2[] = "General_User.sf2";
+
 
 
 typedef struct PC98SnapshotHeader {
@@ -173,23 +175,23 @@ typedef struct AutoKeyEvent {
 } AutoKeyEvent;
 
 static void apply_autokey(PC98 *m, const char *name){
-    if(strcmp(name,"RETURN")==0){ m->last_key_ascii='\r'; m->key_groups[3] |= 0x01; pc98_set_keycode(m,0x1c,1); }
-    else if(strcmp(name,"Z")==0){ pc98_set_keycode(m,0x29,1); }
-    else if(strcmp(name,"X")==0){ pc98_set_keycode(m,0x2a,1); }
-    else if(strcmp(name,"T")==0){ pc98_set_keycode(m,0x14,1); }
-    else if(strcmp(name,"F")==0){ pc98_set_keycode(m,0x20,1); }
-    else if(strcmp(name,"B")==0){ pc98_set_keycode(m,0x2d,1); }
-    else if(strcmp(name,"H")==0){ pc98_set_keycode(m,0x22,1); }
+    if(strcmp(name,"RETURN")==0){ m->last_key_ascii='\r'; pc98_set_keycode(m,0x1c,PC98_KEY_DOWN); }
+    else if(strcmp(name,"Z")==0){ pc98_set_keycode(m,0x29,PC98_KEY_DOWN); }
+    else if(strcmp(name,"X")==0){ pc98_set_keycode(m,0x2a,PC98_KEY_DOWN); }
+    else if(strcmp(name,"T")==0){ pc98_set_keycode(m,0x14,PC98_KEY_DOWN); }
+    else if(strcmp(name,"F")==0){ pc98_set_keycode(m,0x20,PC98_KEY_DOWN); }
+    else if(strcmp(name,"B")==0){ pc98_set_keycode(m,0x2d,PC98_KEY_DOWN); }
+    else if(strcmp(name,"H")==0){ pc98_set_keycode(m,0x22,PC98_KEY_DOWN); }
     /* VG2's loaded control table maps player one to the numeric keypad. */
-    else if(strcmp(name,"KP8")==0 || strcmp(name,"P1UP")==0){ pc98_set_keycode(m,0x43,1); }
-    else if(strcmp(name,"KP4")==0 || strcmp(name,"P1LEFT")==0){ pc98_set_keycode(m,0x46,1); }
-    else if(strcmp(name,"KP2")==0 || strcmp(name,"P1DOWN")==0){ pc98_set_keycode(m,0x4b,1); }
-    else if(strcmp(name,"KP6")==0 || strcmp(name,"P1RIGHT")==0){ pc98_set_keycode(m,0x48,1); }
-    else if(strcmp(name,"UP")==0){ m->key_groups[7] |= 0x02; pc98_set_keycode(m,0x3a,1); }
-    else if(strcmp(name,"DOWN")==0){ m->key_groups[7] |= 0x01; pc98_set_keycode(m,0x3d,1); }
-    else if(strcmp(name,"LEFT")==0){ m->key_groups[7] |= 0x04; pc98_set_keycode(m,0x3b,1); }
-    else if(strcmp(name,"RIGHT")==0){ m->key_groups[7] |= 0x08; pc98_set_keycode(m,0x3c,1); }
-    else { m->last_key_ascii=' '; m->key_groups[6] |= 0x01; pc98_set_keycode(m,0x34,1); }
+    else if(strcmp(name,"KP8")==0 || strcmp(name,"P1UP")==0){ pc98_set_keycode(m,0x43,PC98_KEY_DOWN); }
+    else if(strcmp(name,"KP4")==0 || strcmp(name,"P1LEFT")==0){ pc98_set_keycode(m,0x46,PC98_KEY_DOWN); }
+    else if(strcmp(name,"KP2")==0 || strcmp(name,"P1DOWN")==0){ pc98_set_keycode(m,0x4b,PC98_KEY_DOWN); }
+    else if(strcmp(name,"KP6")==0 || strcmp(name,"P1RIGHT")==0){ pc98_set_keycode(m,0x48,PC98_KEY_DOWN); }
+    else if(strcmp(name,"UP")==0){ pc98_set_keycode(m,0x3a,PC98_KEY_DOWN); }
+    else if(strcmp(name,"DOWN")==0){ pc98_set_keycode(m,0x3d,PC98_KEY_DOWN); }
+    else if(strcmp(name,"LEFT")==0){ pc98_set_keycode(m,0x3b,PC98_KEY_DOWN); }
+    else if(strcmp(name,"RIGHT")==0){ pc98_set_keycode(m,0x3c,PC98_KEY_DOWN); }
+    else { m->last_key_ascii=' '; pc98_set_keycode(m,0x34,PC98_KEY_DOWN); }
 }
 
 static unsigned parse_autokey_script(const char *spec, AutoKeyEvent *events, unsigned cap){
@@ -233,6 +235,7 @@ static int has_ext_ci(const char *p, const char *ext){
 
 int main(int argc, char **argv){
     const char *dump = NULL, *guest = NULL, *hdi = NULL, *wav_path = NULL;
+    const char *sf2_path = DEFAULT_SF2;
     unsigned frames = 0, max_frames = 0xffffffff;
     /* PC-98 machines boot the GDC at either dot clock; the DIP switch tells
        the guest which one, and titles program their display pitch from it.
@@ -241,7 +244,7 @@ int main(int argc, char **argv){
     /* 16MHz is the slowest 386 PC-98 that runs VG2's opening without dropping
        VSync frames; beyond it the title is display-locked and plays the same. */
     double cpu_mhz = 16.0;
-    int selected_sound_mode = PC98_SOUND_MODE_FM;
+    int selected_sound_mode = PC98_SOUND_MODE_SAVED;
     /* Load VG2's real FMP3/MIMIC/PCM4DRV TSRs instead of stubbing INT D2h.
        The opening's scene timing comes out of FMP3's song clock, so this is
        on by default; --no-fm-driver falls back to the HLE stubs. */
@@ -251,6 +254,7 @@ int main(int argc, char **argv){
         else if(strcmp(argv[i],"--hdi")==0 && i+1<argc) hdi = argv[++i];
         else if(strcmp(argv[i],"--frames")==0 && i+1<argc) max_frames = (unsigned)strtoul(argv[++i],0,0);
         else if(strcmp(argv[i],"--wav")==0 && i+1<argc) wav_path = argv[++i];
+        else if(strcmp(argv[i],"--sf2")==0 && i+1<argc) sf2_path = argv[++i];
         else if(strcmp(argv[i],"--fm-driver")==0) fm_driver = 1;
         else if(strcmp(argv[i],"--no-fm-driver")==0) fm_driver = 0;
         else if(strcmp(argv[i],"--sound-mode")==0 && i+1<argc){
@@ -273,7 +277,8 @@ int main(int argc, char **argv){
         else if(!guest) guest = argv[i];
         else fprintf(stderr,"ignoring extra argument: %s\n", argv[i]);
     }
-    if(!hdi && guest && has_ext_ci(guest,".hdi")){
+    if(!hdi && guest && (has_ext_ci(guest,".hdi") ||
+                         has_ext_ci(guest,".fdi"))){
         hdi = guest;
         guest = NULL;
     }
@@ -281,13 +286,16 @@ int main(int argc, char **argv){
     double cpu_hz = cpu_mhz * 1000000.0;
 
     PC98 m; if(!pc98_init(&m,1)) return 1; SDL_EnableUNICODE(1);
+    if(!pc98_load_sf2(&m, sf2_path)){
+        fprintf(stderr,"could not load SoundFont %s\n", sf2_path);
+    }
     pc98_set_sound_mode(&m, selected_sound_mode);
     pc98_set_gdc_clock(&m, gdc_clock);
     pc98_set_cpu_hz(&m, cpu_hz);
     if(hdi){
         if(!pc98_mount_hdi(&m,hdi)){ fprintf(stderr,"could not mount HDI %s\n",hdi); return 1; }
         if(fm_driver) pc98_load_sound_drivers(&m);
-        if(!pc98_boot_hdi(&m)){ fprintf(stderr,"could not boot HDI game executable\n"); return 1; }
+        if(!pc98_boot_hdi(&m)){ fprintf(stderr,"could not boot disk executable\n"); return 1; }
     }
     else if(guest){ if(!pc98_load_program(&m,guest)){ fprintf(stderr,"could not load %s; using built-in demo\n",guest); pc98_load_builtin_text_demo(&m); } }
     else pc98_load_builtin_text_demo(&m);

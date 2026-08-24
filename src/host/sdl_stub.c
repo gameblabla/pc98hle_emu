@@ -337,6 +337,14 @@ Uint8* SDL_GetKeyState(int* numkeys) {
     return g_keys;
 }
 
+void SDLStub_SetKey(unsigned key, enum SDLStubKeyState state) {
+    if (key >= sizeof(g_keys)) {
+        return;
+    }
+
+    g_keys[key] = state == SDL_STUB_KEY_DOWN;
+}
+
 int SDL_OpenAudio(SDL_AudioSpec* desired, SDL_AudioSpec* obtained) {
     if (desired && obtained) *obtained = *desired;
     return 0;

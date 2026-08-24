@@ -237,6 +237,13 @@ typedef struct SDL_AudioSpec {
 #define SDLK_KP7 263
 #define SDLK_KP8 264
 #define SDLK_KP9 265
+#define SDLK_KP_PERIOD 266
+#define SDLK_KP_DIVIDE 267
+#define SDLK_KP_MULTIPLY 268
+#define SDLK_KP_MINUS 269
+#define SDLK_KP_PLUS 270
+#define SDLK_KP_ENTER 271
+#define SDLK_KP_EQUALS 272
 #define SDLK_UP 273
 #define SDLK_DOWN 274
 #define SDLK_RIGHT 275
@@ -258,6 +265,11 @@ typedef struct SDL_AudioSpec {
 #define SDLK_F10 291
 #define SDLK_F11 292
 #define SDLK_F12 293
+#define SDLK_CAPSLOCK 301
+#define SDLK_SCROLLOCK 302
+#define SDLK_LSUPER 311
+#define SDLK_RSUPER 312
+#define SDLK_PRINT 316
 
 #define AUDIO_S16LSB 0x8010
 #define AUDIO_S16 AUDIO_S16LSB
@@ -289,6 +301,13 @@ int SDL_SoftStretch(SDL_Surface* src, SDL_Rect* srcrect, SDL_Surface* dst, SDL_R
 int SDL_BlitSurface(SDL_Surface* src, SDL_Rect* srcrect, SDL_Surface* dst, SDL_Rect* dstrect);
 int SDL_PollEvent(SDL_Event* event);
 Uint8* SDL_GetKeyState(int* numkeys);
+#ifdef USE_LOCAL_SDL_STUB
+enum SDLStubKeyState {
+    SDL_STUB_KEY_UP,
+    SDL_STUB_KEY_DOWN,
+};
+void SDLStub_SetKey(unsigned key, enum SDLStubKeyState state);
+#endif
 int SDL_OpenAudio(SDL_AudioSpec* desired, SDL_AudioSpec* obtained);
 void SDL_CloseAudio(void);
 void SDL_PauseAudio(int pause_on);

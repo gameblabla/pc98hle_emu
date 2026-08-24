@@ -27,6 +27,10 @@ static BOOL env_switch(const char *name, int *cache) {
 #define GET_PF(cpu) (((cpu)->regs.eflags & EFLAGS_PF) != 0)
 #define GET_DF(cpu) (((cpu)->regs.eflags & EFLAGS_DF) != 0)
 
+enum {
+    INT_OVERFLOW_VECTOR = 4,
+};
+
 #define SET_CF(cpu, v) do { (cpu)->regs.eflags = ((cpu)->regs.eflags & ~EFLAGS_CF) | ((v) ? EFLAGS_CF : 0); } while(0)
 #define SET_ZF(cpu, v) do { (cpu)->regs.eflags = ((cpu)->regs.eflags & ~EFLAGS_ZF) | ((v) ? EFLAGS_ZF : 0); } while(0)
 #define SET_SF(cpu, v) do { (cpu)->regs.eflags = ((cpu)->regs.eflags & ~EFLAGS_SF) | ((v) ? EFLAGS_SF : 0); } while(0)
@@ -1803,6 +1807,7 @@ static void execute_instruction(CPUState* cpu) {
 
         /* NOP */
         case 0x90: break;
+        case 0xF5: SET_CF(cpu, !GET_CF(cpu)); break;  /* CMC */
         case 0xF8: SET_CF(cpu, 0); break;  /* CLC */
         case 0xF9: SET_CF(cpu, 1); break;  /* STC */
         case 0xFC: cpu->regs.eflags &= ~EFLAGS_DF; break;  /* CLD */
@@ -2954,6 +2959,20 @@ static void execute_instruction(CPUState* cpu) {
                     break;
                 }
             }
+            break;
+
+        /* INTO */
+        case 0xCE:
+            if(!GET_OF(cpu)){
+                break;
+            }
+            if(cpu->interrupt_handler &&
+               cpu->interrupt_handler(cpu, INT_OVERFLOW_VECTOR)){
+                break;
+            }
+            fprintf(stderr, "Unhandled INTO at EIP=0x%08X\n",
+                    cpu->regs.eip - 1);
+            cpu->halted = true;
             break;
 
         /* INT imm8 */

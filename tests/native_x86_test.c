@@ -7,10 +7,53 @@
 enum {
     TEST_MEM_SIZE = 64 * 1024,
     TEST_STACK = TEST_MEM_SIZE / 2,
+    TEST_INT_OVERFLOW = 4,
     X87_REG_COUNT = 8,
     X87_TOP_SHIFT = 11,
     X87_TWO_PUSH_TAGS = 0x0fff,
 };
+
+static int seen_int = -1;
+
+static BOOL capture_int(CPUState *cpu, u8 vector){
+    (void)cpu;
+    seen_int = vector;
+
+    return TRUE;
+}
+
+static int test_cmc(void){
+    unsigned char memory[TEST_MEM_SIZE] = { 0xf5 };
+    CPUState cpu;
+    i386_init(&cpu,memory,sizeof(memory));
+
+    cpu.regs.eflags |= EFLAGS_CF;
+    i386_step(&cpu);
+    int failed = cpu.halted || (cpu.regs.eflags & EFLAGS_CF);
+    if(failed){
+        fprintf(stderr,"CMC did not complement carry\n");
+    }
+
+    return failed;
+}
+
+static int test_into(void){
+    unsigned char memory[TEST_MEM_SIZE] = { 0xce };
+    CPUState cpu;
+    i386_init(&cpu, memory, sizeof(memory));
+    cpu.interrupt_handler = capture_int;
+    cpu.regs.eflags |= EFLAGS_OF;
+
+    seen_int = -1;
+    i386_step(&cpu);
+
+    if(seen_int == TEST_INT_OVERFLOW && !cpu.halted){
+        return 0;
+    }
+
+    fprintf(stderr, "INTO did not raise INT 4\n");
+    return 1;
+}
 
 static long double st(const X87State *x87, unsigned index){
     unsigned top = (x87->sw >> X87_TOP_SHIFT) & (X87_REG_COUNT - 1);
@@ -83,6 +126,14 @@ static int test_flat_data_limit(void){
 }
 
 int main(void){
+    if(test_cmc()){
+        return 1;
+    }
+
+    if(test_into()){
+        return 1;
+    }
+
     if(test_x87_stack_order()){
         return 1;
     }

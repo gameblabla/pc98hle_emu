@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 enum {
     GDC_PARAM_PORT = 0xA0,
@@ -9,7 +10,471 @@ enum {
     GDC_PRAM_LOAD_12 = 0x7C,
     GDC_PRAM_START = 12,
     GDC_PRAM_COUNT = 4,
+    KAO_INT = 0x83,
+    SHSW_INT = 0xD7,
+    DOS_INT = 0x21,
+    DOS_GET_LISTS = 0x52,
+    DOS_RESIZE_BLOCK = 0x4A,
+    DOS_FIRST_MCB_SEG = 0x0040,
+    DOS_SHARED_SEG = 0x9A00,
+    PSP_ENV_OFF = 0x2C,
+    TEST_RESIDENT_TOP = 0x0A1D,
+    TEST_ENV_PARAS = 0x0010,
+    TEST_BLOCK_PARAS = 0x0943,
+    CRT_IRQ_BIT = 0x04,
+    MCB_OWNER_OFF = 0x01,
+    MCB_SIZE_OFF = 0x03,
+    CRT_INT = 0x0A,
+    FILE_INT = 0xD3,
+    SHARED_INT = 0xD6,
+    OLD_PROGRAM_SEG = 0x1200,
+    RESIDENT_HANDLER_SEG = 0x0800,
+    HANDLER_OFF = 0x0100,
+    STUB_SEG = 0xF000,
+    DRIVER_STUB_OFF = 0xF000,
+    TEST_HANDLER_SEG = 0x0100,
+    TEST_HANDLER_OFF = 0x0123,
+    TEST_CALLER_SEG = 0x0200,
+    KEYBOARD_STATUS_PORT = 0x0043,
+    MOUSE_DATA_PORT = 0x7FD9,
+    KEYBOARD_READY = 0x05,
+    MOUSE_BUTTONS_UP = 0xE0,
+    KEYBOARD_DATA_PORT = 0x0041,
+    KEYBOARD_RX_READY = 0x02,
+    MOUSE_PORT_C = 0x7FDD,
+    UP_KEY = 0x3A,
+    KEY_RELEASE = 0x80,
+    MOUSE_X_LOW = 0x62,
+    MOUSE_X_HIGH = 0x61,
+    MOUSE_Y_LOW = 0x6E,
+    MOUSE_Y_HIGH = 0x6F,
+    PC98_LEFT_BRACKET = 0x1B,
+    PC98_KEYPAD_PLUS = 0x49,
+    PC98_CAPS = 0x71,
+    KEYBOARD_INT = 0x18,
+    KEY_SENSE = 0x04,
+    RETURN_GROUP = 3,
+    RETURN_GROUP_BIT = 0x10,
+    DPMI_INT = 0x31,
+    DPMI_SIMULATE_INT = 0x0300,
+    RMCS_ADDR = 0x1000,
+    RMCS_EAX_OFF = 0x1C,
+    SETUP_HEADER_SIZE = 32,
 };
+
+static int add_disk_file(HDI *h, const char *path, const u8 *data,
+                         unsigned size){
+    HDIFile *file = &h->files[h->count++];
+    snprintf(file->path, sizeof(file->path), "%s", path);
+    file->size = size;
+    file->data = malloc(size);
+    if(!file->data){
+        return 0;
+    }
+
+    memcpy(file->data, data, size);
+    return 1;
+}
+
+static int test_fdi_boot_shell(void){
+    static const u8 config[] = "files=5\r\nshell=setup.com\r\n";
+    static const u8 setup[SETUP_HEADER_SIZE] = {
+        0xFA, 0xEB, 0x1D, 0x90, 0x80, 0x32, 0x50, 0x55,
+        0x59, 0x4F, 0x39, 0x38, 0x2D, 0x31,
+    };
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    m->hdi_mounted = 1;
+    int added = add_disk_file(&m->hdi, "CONFIG.SYS", config,
+                              sizeof(config) - 1u) &&
+        add_disk_file(&m->hdi, "SETUP.COM", setup, sizeof(setup));
+    int booted = added && pc98_boot_hdi(m);
+    int failed = !booted || strcmp(m->program_path, "SETUP.COM") != 0;
+    if(failed){
+        fprintf(stderr, "FDI did not boot CONFIG.SYS shell\n");
+    }
+
+    hdi_unmount(&m->hdi);
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
+static int test_dos_verify_flag(void){
+    static const u8 program[] = {
+        0xB8, 0x01, 0x2E,       /* mov ax,2E01h */
+        0xCD, 0x21,             /* int 21h */
+        0xEB, 0xFE,             /* loop forever */
+    };
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+    if(!pc98_load_program_bytes(m,"VERIFY.COM",program,sizeof(program))){
+        pc98_destroy(m);
+        free(m);
+        return 1;
+    }
+
+    pc98_run_frame(m,32);
+    int failed = m->cpu.halted;
+    if(failed){
+        fprintf(stderr,"DOS verification flag halted the guest\n");
+    }
+
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
+static int test_input_reset(void){
+    PC98 *m = malloc(sizeof(*m));
+    if(!m){
+        return 1;
+    }
+    if(!pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    u8 keyboard = (u8)pc98_port_read(KEYBOARD_STATUS_PORT, 1);
+    u8 mouse = (u8)pc98_port_read(MOUSE_DATA_PORT, 1);
+    int failed = keyboard != KEYBOARD_READY || mouse != MOUSE_BUTTONS_UP;
+    if(failed){
+        fprintf(stderr, "input devices did not reset\n");
+    }
+
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
+static int test_input_data(void){
+    PC98 *m = malloc(sizeof(*m));
+    if(!m){
+        return 1;
+    }
+    if(!pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    pc98_key_event(m, UP_KEY, PC98_KEY_DOWN);
+    u8 make_status = (u8)pc98_port_read(KEYBOARD_STATUS_PORT, 1);
+    u8 make = (u8)pc98_port_read(KEYBOARD_DATA_PORT, 1);
+    pc98_key_event(m, UP_KEY, PC98_KEY_UP);
+    u8 release = (u8)pc98_port_read(KEYBOARD_DATA_PORT, 1);
+
+    pc98_mouse_move(m, 18, -2);
+    pc98_mouse_button(m, PC98_MOUSE_LEFT, PC98_KEY_DOWN);
+    pc98_port_write(MOUSE_PORT_C, 0x00, 1);
+    pc98_port_write(MOUSE_PORT_C, 0x80, 1);
+    u8 x_low = (u8)pc98_port_read(MOUSE_DATA_PORT, 1);
+    pc98_port_write(MOUSE_PORT_C, 0xA0, 1);
+    u8 x_high = (u8)pc98_port_read(MOUSE_DATA_PORT, 1);
+    pc98_port_write(MOUSE_PORT_C, 0xC0, 1);
+    u8 y_low = (u8)pc98_port_read(MOUSE_DATA_PORT, 1);
+    pc98_port_write(MOUSE_PORT_C, 0xE0, 1);
+    u8 y_high = (u8)pc98_port_read(MOUSE_DATA_PORT, 1);
+
+    int failed = !(make_status & KEYBOARD_RX_READY) || make != UP_KEY ||
+        release != (UP_KEY | KEY_RELEASE) || x_low != MOUSE_X_LOW ||
+        x_high != MOUSE_X_HIGH || y_low != MOUSE_Y_LOW ||
+        y_high != MOUSE_Y_HIGH;
+    if(failed){
+        fprintf(stderr, "input data path is invalid\n");
+    }
+
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
+static int test_host_key_map(void){
+    PC98 *m = malloc(sizeof(*m));
+    if(!m){
+        return 1;
+    }
+    if(!pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    SDLStub_SetKey(SDLK_LEFTBRACKET, SDL_STUB_KEY_DOWN);
+    pc98_poll_input(m);
+    u8 bracket = (u8)pc98_port_read(KEYBOARD_DATA_PORT, 1);
+    SDLStub_SetKey(SDLK_LEFTBRACKET, SDL_STUB_KEY_UP);
+    pc98_poll_input(m);
+    pc98_port_read(KEYBOARD_DATA_PORT, 1);
+
+    SDLStub_SetKey(SDLK_KP_PLUS, SDL_STUB_KEY_DOWN);
+    pc98_poll_input(m);
+    u8 keypad_plus = (u8)pc98_port_read(KEYBOARD_DATA_PORT, 1);
+    SDLStub_SetKey(SDLK_KP_PLUS, SDL_STUB_KEY_UP);
+    pc98_poll_input(m);
+    pc98_port_read(KEYBOARD_DATA_PORT, 1);
+
+    SDLStub_SetKey(SDLK_CAPSLOCK, SDL_STUB_KEY_DOWN);
+    pc98_poll_input(m);
+    u8 caps_on = (u8)pc98_port_read(KEYBOARD_DATA_PORT, 1);
+    SDLStub_SetKey(SDLK_CAPSLOCK, SDL_STUB_KEY_UP);
+    pc98_poll_input(m);
+    u8 caps_release_status = (u8)pc98_port_read(KEYBOARD_STATUS_PORT, 1);
+    SDLStub_SetKey(SDLK_CAPSLOCK, SDL_STUB_KEY_DOWN);
+    pc98_poll_input(m);
+    u8 caps_off = (u8)pc98_port_read(KEYBOARD_DATA_PORT, 1);
+    SDLStub_SetKey(SDLK_CAPSLOCK, SDL_STUB_KEY_UP);
+
+    int failed = bracket != PC98_LEFT_BRACKET ||
+        keypad_plus != PC98_KEYPAD_PLUS || caps_on != PC98_CAPS ||
+        (caps_release_status & KEYBOARD_RX_READY) ||
+        caps_off != (PC98_CAPS | KEY_RELEASE);
+    if(failed){
+        fprintf(stderr, "host keyboard map is invalid\n");
+    }
+
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
+static int test_bios_key_group(void){
+    PC98 *m = malloc(sizeof(*m));
+    if(!m){
+        return 1;
+    }
+    if(!pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    SDLStub_SetKey(SDLK_RETURN, SDL_STUB_KEY_DOWN);
+    pc98_poll_input(m);
+    m->cpu.regs.eax = (KEY_SENSE << 8) | RETURN_GROUP;
+    pc98_interrupt(&m->cpu, KEYBOARD_INT);
+    u8 group = (u8)(m->cpu.regs.eax >> 8);
+
+    m->djgpp_mode = 1;
+    m->mem[RMCS_ADDR + RMCS_EAX_OFF] = RETURN_GROUP;
+    m->mem[RMCS_ADDR + RMCS_EAX_OFF + 1] = KEY_SENSE;
+    m->cpu.regs.eax = DPMI_SIMULATE_INT;
+    m->cpu.regs.ebx = KEYBOARD_INT;
+    m->cpu.regs.edi = RMCS_ADDR;
+    pc98_interrupt(&m->cpu, DPMI_INT);
+    u8 dpmi_group = m->mem[RMCS_ADDR + RMCS_EAX_OFF + 1];
+    SDLStub_SetKey(SDLK_RETURN, SDL_STUB_KEY_UP);
+
+    int failed = group != RETURN_GROUP_BIT || dpmi_group != RETURN_GROUP_BIT;
+    if(failed){
+        fprintf(stderr, "BIOS Return group is invalid\n");
+    }
+
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
+static int test_driver_stub_int(void){
+    PC98 *m = malloc(sizeof(*m));
+    if(!m){
+        return 1;
+    }
+    if(!pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    u32 ivt = SHARED_INT * 4u;
+    m->mem[ivt] = DRIVER_STUB_OFF & 0xffu;
+    m->mem[ivt + 1] = DRIVER_STUB_OFF >> 8;
+    m->mem[ivt + 2] = STUB_SEG & 0xffu;
+    m->mem[ivt + 3] = STUB_SEG >> 8;
+    m->cpu.regs.eax = 0;
+
+    pc98_interrupt(&m->cpu, SHARED_INT);
+
+    int failed = (u16)m->cpu.regs.eax != DOS_SHARED_SEG ||
+        m->cpu.regs.cs == STUB_SEG;
+    if(failed){
+        fprintf(stderr, "ROM sentinel entered as guest code\n");
+    }
+
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
+static int test_exec_psp(void){
+    static const u8 mz[32] = {
+        'M', 'Z', 32, 0, 1, 0, 0, 0,
+        2, 0,
+    };
+    static const char program[] = "TEST.EXE";
+    PC98 *m = malloc(sizeof(*m));
+    if(!m){
+        return 1;
+    }
+    if(!pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    m->resident_top = TEST_RESIDENT_TOP;
+    m->gdc_crtv_irq_armed = 1;
+    m->gdc_crtv_irq_pending = 1;
+    m->pic_irr[0] |= CRT_IRQ_BIT;
+    u32 old_ivt = CRT_INT * 4u;
+    m->mem[old_ivt] = HANDLER_OFF & 0xffu;
+    m->mem[old_ivt + 1] = HANDLER_OFF >> 8;
+    m->mem[old_ivt + 2] = OLD_PROGRAM_SEG & 0xffu;
+    m->mem[old_ivt + 3] = OLD_PROGRAM_SEG >> 8;
+    u32 resident_ivt = FILE_INT * 4u;
+    m->mem[resident_ivt] = HANDLER_OFF & 0xffu;
+    m->mem[resident_ivt + 1] = HANDLER_OFF >> 8;
+    m->mem[resident_ivt + 2] = RESIDENT_HANDLER_SEG & 0xffu;
+    m->mem[resident_ivt + 3] = RESIDENT_HANDLER_SEG >> 8;
+    if(!pc98_load_program_bytes(m, program, mz, sizeof(mz))){
+        pc98_destroy(m);
+        free(m);
+        return 1;
+    }
+
+    u32 psp = (u32)m->psp_seg << 4;
+    u16 initial_end = m->mem[psp + 2] | ((u16)m->mem[psp + 3] << 8);
+    u16 env_seg = m->mem[psp + PSP_ENV_OFF] |
+        ((u16)m->mem[psp + PSP_ENV_OFF + 1] << 8);
+    u32 env = (u32)env_seg << 4;
+    u32 program_mcb = (u32)(m->psp_seg - 1) << 4;
+
+    m->cpu.regs.eax = DOS_RESIZE_BLOCK << 8;
+    m->cpu.regs.ebx = TEST_BLOCK_PARAS;
+    m->cpu.regs.es = m->psp_seg;
+    pc98_interrupt(&m->cpu, DOS_INT);
+
+    u16 resized_end = m->mem[psp + 2] | ((u16)m->mem[psp + 3] << 8);
+    u16 mcb_owner = m->mem[program_mcb + MCB_OWNER_OFF] |
+        ((u16)m->mem[program_mcb + MCB_OWNER_OFF + 1] << 8);
+    u16 mcb_size = m->mem[program_mcb + MCB_SIZE_OFF] |
+        ((u16)m->mem[program_mcb + MCB_SIZE_OFF + 1] << 8);
+    int failed = m->psp_seg != TEST_RESIDENT_TOP + TEST_ENV_PARAS + 2 ||
+        initial_end != DOS_SHARED_SEG ||
+        resized_end != m->psp_seg + TEST_BLOCK_PARAS ||
+        env_seg != TEST_RESIDENT_TOP + 1 || m->mem[env] != 0 || m->mem[env + 1] != 0 ||
+        m->mem[env + 2] != 1 || m->mem[env + 3] != 0 ||
+        strcmp((char *)m->mem + env + 4, program) ||
+        mcb_owner != m->psp_seg || mcb_size != TEST_BLOCK_PARAS ||
+        m->gdc_crtv_irq_armed || m->gdc_crtv_irq_pending ||
+        (m->pic_irr[0] & CRT_IRQ_BIT) ||
+        m->int_vec_seg[CRT_INT] != STUB_SEG ||
+        m->mem[old_ivt + 2] != (STUB_SEG & 0xffu) ||
+        m->mem[old_ivt + 3] != (STUB_SEG >> 8) ||
+        m->int_vec_seg[FILE_INT] != RESIDENT_HANDLER_SEG;
+    if(failed){
+        fprintf(stderr, "EXEC PSP state is invalid\n");
+    }
+
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
+static int test_dos_info(void){
+    PC98 *m = malloc(sizeof(*m));
+    if(!m){
+        return 1;
+    }
+    if(!pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    m->cpu.regs.eax = DOS_GET_LISTS << 8;
+    pc98_interrupt(&m->cpu, DOS_INT);
+
+    u32 ptr = ((u32)m->cpu.regs.es << 4) + (u16)m->cpu.regs.ebx;
+    u16 first_mcb = 0;
+    if(ptr >= 2 && ptr < PC98_MEM_SIZE){
+        first_mcb = m->mem[ptr - 2] |
+            ((u16)m->mem[ptr - 1] << 8);
+    }
+    int failed = first_mcb != DOS_FIRST_MCB_SEG || m->cpu.halted;
+    if(failed){
+        fprintf(stderr, "DOS list of lists is missing\n");
+    }
+
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
+static int test_shsw_hle_int(void){
+    PC98 *m = malloc(sizeof(*m));
+    if(!m){
+        return 1;
+    }
+    if(!pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    u32 ivt = SHSW_INT * 4u;
+    m->mem[ivt] = 0;
+    m->mem[ivt + 1] = 0;
+    m->mem[ivt + 2] = TEST_HANDLER_SEG & 0xffu;
+    m->mem[ivt + 3] = TEST_HANDLER_SEG >> 8;
+    m->cpu.regs.cs = TEST_CALLER_SEG;
+    m->cpu.regs.eip = TEST_CALLER_SEG << 4;
+    m->cpu.regs.eax = 2;
+
+    pc98_interrupt(&m->cpu, SHSW_INT);
+
+    int failed = m->cpu.regs.cs != TEST_CALLER_SEG;
+    if(failed){
+        fprintf(stderr, "INT D7 bypassed its HLE bridge\n");
+    }
+
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
+static int test_guest_int(void){
+    PC98 *m = malloc(sizeof(*m));
+    if(!m){
+        return 1;
+    }
+    if(!pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    u32 ivt = KAO_INT * 4u;
+    m->mem[ivt] = TEST_HANDLER_OFF & 0xffu;
+    m->mem[ivt + 1] = TEST_HANDLER_OFF >> 8;
+    m->mem[ivt + 2] = TEST_HANDLER_SEG & 0xffu;
+    m->mem[ivt + 3] = TEST_HANDLER_SEG >> 8;
+    m->cpu.regs.cs = TEST_CALLER_SEG;
+    m->cpu.regs.eip = TEST_CALLER_SEG << 4;
+    m->dos_child_active = 1;
+
+    pc98_interrupt(&m->cpu, KAO_INT);
+
+    u32 expected_eip = ((u32)TEST_HANDLER_SEG << 4) + TEST_HANDLER_OFF;
+    int failed = m->cpu.regs.cs != TEST_HANDLER_SEG ||
+        m->cpu.regs.eip != expected_eip;
+    if(failed){
+        fprintf(stderr, "DOS child INT 83 did not enter its guest handler\n");
+    }
+
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
 
 static int test_pram_upper_half(void){
     static const u8 expected[GDC_PRAM_COUNT] = {
@@ -50,5 +515,45 @@ static int test_pram_upper_half(void){
 }
 
 int main(void){
+    if(test_fdi_boot_shell()){
+        return 1;
+    }
+    if(test_dos_verify_flag()){
+        return 1;
+    }
+
+    if(test_input_reset()){
+        return 1;
+    }
+    if(test_input_data()){
+        return 1;
+    }
+    if(test_host_key_map()){
+        return 1;
+    }
+    if(test_bios_key_group()){
+        return 1;
+    }
+
+    if(test_driver_stub_int()){
+        return 1;
+    }
+
+    if(test_exec_psp()){
+        return 1;
+    }
+
+    if(test_dos_info()){
+        return 1;
+    }
+
+    if(test_shsw_hle_int()){
+        return 1;
+    }
+
+    if(test_guest_int()){
+        return 1;
+    }
+
     return test_pram_upper_half();
 }

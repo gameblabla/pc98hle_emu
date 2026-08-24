@@ -5,12 +5,42 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <ctype.h>
 #include <math.h>
 
 static PC98 *g_machine;
+
+enum {
+    PC98_INT_FILE = 0xD3,
+    PC98_INT_EXEC = 0xD7,
+    PC98_INT_STUB_SEG = 0xF000,
+    PC98_INT_STUB_OFF = 0x0100,
+    PC98_DOS_INFO_SEG = 0xF000,
+    PC98_DOS_INFO_OFF = 0x0200,
+    PC98_DOS_FIRST_MCB_SEG = 0x0040,
+    PC98_DOS_SYSTEM_OWNER = 0x0008,
+    PC98_PSP_NEXT_SEG_OFF = 0x0002,
+    PC98_PSP_ENV_SEG_OFF = 0x002C,
+    PC98_ENV_BYTES = 0x0100,
+    PC98_ENV_PARAS = PC98_ENV_BYTES / 16,
+    PC98_ENV_PATH_OFF = 0x0004,
+    PC98_PIC_CRT_IRQ = 0x04,
+    PC98_PIC_KEY_IRQ = 0x02,
+    PC98_PIC_MOUSE_IRQ = 0x20,
+    PC98_PIC_CASCADE_IRQ = 0x80,
+    PC98_INT_KEYBOARD_IRQ = 0x09,
+    PC98_INT_MOUSE_IRQ = 0x15,
+    PC98_MCB_OWNER_OFF = 0x01,
+    PC98_MCB_SIZE_OFF = 0x03,
+    MPU_DATA_C0 = 0xC0D0,
+    MPU_STATUS_C0 = 0xC0D2,
+    MPU_DATA_E0 = 0xE0D0,
+    MPU_STATUS_E0 = 0xE0D2,
+    PC98_COM_BLOCK_PARAS = 0x1000,
+};
 
 static void dos_path_from_guest(PC98*m, char *out, size_t cap, u16 seg, u16 off);
 static int alloc_handle(PC98*m, HDIFile*f);
@@ -24,6 +54,8 @@ static int load_hdi_program_file(PC98*m,const char*name,HDIFile*f);
 static int wildcard_match(const char*pat,const char*name);
 static int pc98_mount_host_dir_for_program(PC98*m,const char*program_path);
 static void setup_psp_fcb(PC98 *m, const char *tail);
+static HDIFile *config_shell(HDI *h);
+static int exec_com_child(PC98 *m, HDIFile *file, CPUState *cpu);
 
 
 static void pc98_dos_mem_reset(PC98 *m, u16 start, u16 limit){
@@ -1092,6 +1124,26 @@ static void install_default_interrupt_stubs(PC98*m){
     m->mem[0xF0100] = 0xCF;
 }
 
+static void retire_program_vectors(PC98 *m, u16 resident_top){
+    for(unsigned vector = 0; vector < 256; vector++){
+        u32 ivt = vector * 4u;
+        u16 off = m->mem[ivt] | ((u16)m->mem[ivt + 1] << 8);
+        u16 seg = m->mem[ivt + 2] | ((u16)m->mem[ivt + 3] << 8);
+        m->int_vec_seg[vector] = seg;
+        m->int_vec_off[vector] = off;
+        if(seg < resident_top || seg >= m->d6_seg){
+            continue;
+        }
+
+        m->int_vec_seg[vector] = PC98_INT_STUB_SEG;
+        m->int_vec_off[vector] = PC98_INT_STUB_OFF;
+        m->mem[ivt] = PC98_INT_STUB_OFF & 0xffu;
+        m->mem[ivt + 1] = PC98_INT_STUB_OFF >> 8;
+        m->mem[ivt + 2] = PC98_INT_STUB_SEG & 0xffu;
+        m->mem[ivt + 3] = PC98_INT_STUB_SEG >> 8;
+    }
+}
+
 
 static void set_asset_dir(PC98 *m, const char *path){
     strncpy(m->program_path, path ? path : "", sizeof(m->program_path)-1);
@@ -1214,9 +1266,7 @@ int pc98_init(PC98 *m, int scale){
     memcpy(m->palette, default_pal, sizeof(default_pal));
     memcpy(m->display_palette, default_pal, sizeof(default_pal));
     pc98_opna_reset(&m->opna);
-    /* Configure VG2 for FM rather than the MIDI bank its bundled save asks
-       for; --sound-mode overrides this. */
-    m->sound_mode = PC98_SOUND_MODE_FM;
+    m->sound_mode = PC98_SOUND_MODE_SAVED;
     m->cpu_hz = 16000000.0;
     m->cursor_visible = 1;
     m->system_line_visible = 1;
@@ -1232,6 +1282,7 @@ int pc98_init(PC98 *m, int scale){
     pc98_set_gdc_clock(m, PC98_GDC_CLOCK_2_5MHZ);
     m->d6_seg = 0x9A00;
     clear_text(m);
+    pc98_input_reset(m);
     for(int i=0;i<256;i++){ m->int_vec_seg[i]=0xF000; m->int_vec_off[i]=0x0100; }
     install_default_interrupt_stubs(m);
     i386_init(&m->cpu, m->mem, PC98_MEM_SIZE);
@@ -1246,6 +1297,7 @@ int pc98_init(PC98 *m, int scale){
 }
 
 void pc98_destroy(PC98 *m){
+    pc98_midi_destroy(m->midi);
     pc98_cgrom_shutdown();
 #ifndef USE_LOCAL_SDL_STUB
     if(m->screen) SDL_FreeSurface(m->screen);
@@ -1260,13 +1312,38 @@ static void setup_com_regs(PC98 *m){
     m->mem[phys(m->load_seg,0)] = 0xCD; m->mem[phys(m->load_seg,1)] = 0x20;
 }
 
-static void setup_psp_tail(PC98 *m, const char *tail){
+static void setup_psp_tail(PC98 *m, const char *tail, const char *program){
     u32 p = phys(m->psp_seg,0);
     if(p + 0x100 >= PC98_MEM_SIZE) return;
     m->mem[p+0x00] = 0xCD; m->mem[p+0x01] = 0x20;
-    /* Non-zero environment segment keeps Open Watcom/DOS startup from
-       returning through the parent far-return path after main exits. */
-    m->mem[p+0x2C] = 0x90; m->mem[p+0x2D] = 0x00;
+    m->mem[p+PC98_PSP_NEXT_SEG_OFF] = m->d6_seg & 0xffu;
+    m->mem[p+PC98_PSP_NEXT_SEG_OFF+1] = m->d6_seg >> 8;
+    u16 env_seg = (u16)(m->psp_seg - PC98_ENV_PARAS - 1);
+    m->mem[p+PC98_PSP_ENV_SEG_OFF] = env_seg & 0xffu;
+    m->mem[p+PC98_PSP_ENV_SEG_OFF+1] = env_seg >> 8;
+
+    /* DOS stores argv[0] after the environment terminator and count. */
+    u32 env = phys(env_seg, 0);
+    memset(m->mem + env, 0, PC98_ENV_BYTES);
+    m->mem[env + 2] = 1;
+    snprintf((char *)m->mem + env + PC98_ENV_PATH_OFF,
+             PC98_ENV_BYTES - PC98_ENV_PATH_OFF, "%s", program ? program : "");
+
+    /* DOS allocates separate environment and executable MCBs. */
+    u32 env_mcb = phys((u16)(env_seg - 1), 0);
+    u32 program_mcb = phys((u16)(m->psp_seg - 1), 0);
+    m->mem[env_mcb] = 'M';
+    m->mem[env_mcb + PC98_MCB_OWNER_OFF] = m->psp_seg & 0xffu;
+    m->mem[env_mcb + PC98_MCB_OWNER_OFF + 1] = m->psp_seg >> 8;
+    m->mem[env_mcb + PC98_MCB_SIZE_OFF] = PC98_ENV_PARAS & 0xffu;
+    m->mem[env_mcb + PC98_MCB_SIZE_OFF + 1] = PC98_ENV_PARAS >> 8;
+    m->mem[program_mcb] = 'Z';
+    m->mem[program_mcb + PC98_MCB_OWNER_OFF] = m->psp_seg & 0xffu;
+    m->mem[program_mcb + PC98_MCB_OWNER_OFF + 1] = m->psp_seg >> 8;
+    u16 program_paras = (u16)(m->d6_seg - m->psp_seg);
+    m->mem[program_mcb + PC98_MCB_SIZE_OFF] = program_paras & 0xffu;
+    m->mem[program_mcb + PC98_MCB_SIZE_OFF + 1] = program_paras >> 8;
+
     size_t n = tail ? strlen(tail) : 0; if(n > 126) n = 126;
     m->mem[p+0x80] = (u8)n;
     if(n) memcpy(m->mem+p+0x81, tail, n);
@@ -1339,7 +1416,7 @@ int pc98_load_mz_exe(PC98 *m, const char *path){
     set_asset_dir(m,path);
     pc98_mount_host_dir_for_program(m,path);
     m->psp_seg=0x0050; m->load_seg=(u16)(m->psp_seg+0x10);
-    setup_psp_tail(m, NULL);
+    setup_psp_tail(m, NULL, path);
     u32 base=phys(m->load_seg,0);
     fseek(f,(long)header_size,SEEK_SET); size_t got=fread(m->mem+base,1,MIN(image_size,PC98_MEM_SIZE-base),f);
     fseek(f,(long)reltab,SEEK_SET);
@@ -1688,7 +1765,7 @@ static void dj_reflect_int(PC98 *m, u8 vec, u32 rmcs_lin){
     if(vec==0x21){ dj_dos21(m,&r); }
     else if(vec==0x18){ /* PC-98 keyboard BIOS */
         u8 ah=(u8)(r.eax>>8);
-        if(ah==0x04){ u8 grp=(u8)r.eax; u8 bits = grp<10 ? m->key_groups[grp] : 0; r.eax=(r.eax&0xFFFF00FFu)|((u32)bits<<8); }
+        if(ah==0x04){ u8 grp=(u8)r.eax; u8 bits = grp<PC98_KEY_GROUP_COUNT ? m->key_groups[grp] : 0; r.eax=(r.eax&0xFFFF00FFu)|((u32)bits<<8); }
     }
     /* write registers + carry back into the RM-call structure */
     djm_w32(m,rmcs_lin+0x1C,r.eax); djm_w32(m,rmcs_lin+0x10,r.ebx);
@@ -1776,10 +1853,8 @@ static void dj_dpmi(PC98 *m, CPUState *cpu){
    at offset 10 as the sound source, switching on it to pick the song bank's
    extension: 0 and 1 give the GS banks (.HGS/.HG2), 2 CD audio, 3 the FM
    bank (.HFM), 4 FM with the 86 board's PCM (.HF2), and 5 plays nothing.
-   The save shipped on this image says 1, so the game hands FMP3 a MIDI song
-   it can only play through MIMIC and a MIDI board; here the board stays
-   silent and the opening's music-synchronised waits fall back on FMP3's idle
-   clock.  Rewriting the field as the file is read selects FM instead,
+   The save shipped on this image says 1, selecting its MIDI+PCM bank.
+   Rewriting the field as the file is read supports command-line overrides
    without touching the image. */
 
 static int path_is(const char *path, const char *name){
@@ -1830,29 +1905,65 @@ BOOL djgpp_pm_interrupt(PC98 *m, CPUState *cpu, u8 vector){
 static void pc98_push16_irq(PC98 *m, u16 v);
 static void pc98_read_ivt_vector(const PC98 *m, u8 vec, u16 *seg, u16 *off);
 
-/* Software INT into a handler a resident driver installed.  The interpreter
-   has no IVT dispatch of its own, so INT n always lands here first; anything
-   a TSR owns has to be handed back to the guest. */
-static int pc98_dispatch_resident_int(PC98 *m, CPUState *cpu, u8 vector){
-    if(m->resident_top <= 0x0050u) return 0;
+/* Hand software INT back to a guest-installed IVT handler. */
+static int pc98_dispatch_guest_int(PC98 *m, CPUState *cpu, u8 vector){
     u16 seg, off;
     pc98_read_ivt_vector(m, vector, &seg, &off);
-    if(seg < 0x0050u || seg >= m->resident_top) return 0;
+
+    /* Real-mode INT follows any installed IVT target, including handlers in
+       the active program.  The shared ROM IRET marks HLE-owned vectors. */
+    if((seg == 0 && off == 0) ||
+       seg == PC98_INT_STUB_SEG){
+        return 0;
+    }
+
     u16 ret_off = (u16)(cpu->regs.eip - (((u32)cpu->regs.cs) << 4));
     pc98_push16_irq(m, (u16)cpu->regs.eflags);
     pc98_push16_irq(m, cpu->regs.cs);
     pc98_push16_irq(m, ret_off);
-    cpu->regs.eflags &= ~(u32)0x300u;
+    cpu->regs.eflags &= ~(u32)(EFLAGS_IF | EFLAGS_TF);
     cpu->regs.cs = seg;
     cpu->regs.eip = phys(seg, off);
     return 1;
+}
+
+static int pc98_owns_int(u8 vector, u8 function){
+    if(vector == PC98_INT_EXEC){
+        return 1;
+    }
+
+    if(vector != PC98_INT_FILE){
+        return 0;
+    }
+
+    switch(function){
+    case 0x01: case 0x02: case 0x03:
+    case 0x04: case 0x05: case 0x08:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void mimic_path(PC98 *m, CPUState *cpu, char *path, size_t cap){
+    dos_path_from_guest(m,path,cap,get_ds(cpu),get_dx(cpu));
+    if(path[0]){
+        return;
+    }
+
+    /* SHSW normally supplies the current child name to MIMIC's overlay I/O. */
+    snprintf(path,cap,"%s",m->program_path);
 }
 
 BOOL pc98_interrupt(CPUState *cpu, u8 vector){
     PC98 *m=g_machine; if(!m) return FALSE;
     if(m->djgpp_mode) return djgpp_pm_interrupt(m, cpu, vector);
     if(getenv("PC98_TRACE_INTS")) fprintf(stderr,"INT %02X AX=%04X BX=%04X CX=%04X DX=%04X DS=%04X ES=%04X CS:IP=%04X:%04X\n", vector, (unsigned)(cpu->regs.eax&0xffff), (unsigned)(cpu->regs.ebx&0xffff), (unsigned)(cpu->regs.ecx&0xffff), (unsigned)(cpu->regs.edx&0xffff), cpu->regs.ds, cpu->regs.es, cpu->regs.cs, (unsigned)(cpu->regs.eip&0xffff));
-    if(!m->dos_child_active && pc98_dispatch_resident_int(m, cpu, vector)) return TRUE;
+    /* Guest hooks own their vectors except DOS-layer HLE services. */
+    if(!pc98_owns_int(vector, ah(cpu)) &&
+       pc98_dispatch_guest_int(m,cpu,vector)){
+        return TRUE;
+    }
     switch(vector){
     case 0x20: return pc98_terminate_program(m,cpu,0);
     case 0x27: /* old-style TSR: DX = bytes of the code segment to keep */
@@ -1881,16 +1992,28 @@ BOOL pc98_interrupt(CPUState *cpu, u8 vector){
             if(sub == 0x01 || sub == 0x07 || sub == 0x08){ set_al(cpu,0); set_cf(cpu,0); return TRUE; }
             set_al(cpu,0); set_cf(cpu,0); return TRUE;
         }
+        case 0x0e: set_al(cpu,3); set_cf(cpu,0); return TRUE;
         case 0x19: set_al(cpu,2); set_cf(cpu,0); return TRUE; /* current drive C: */
         case 0x1a: m->dta_seg=get_ds(cpu); m->dta_off=get_dx(cpu); set_cf(cpu,0); return TRUE;
         case 0x25: { u8 vec=al(cpu); m->int_vec_seg[vec]=get_ds(cpu); m->int_vec_off[vec]=get_dx(cpu); u32 ivt=(u32)vec*4u; m->mem[ivt]=m->int_vec_off[vec]&255; m->mem[ivt+1]=m->int_vec_off[vec]>>8; m->mem[ivt+2]=m->int_vec_seg[vec]&255; m->mem[ivt+3]=m->int_vec_seg[vec]>>8; set_cf(cpu,0); return TRUE; }
         case 0x2a: set_ax(cpu,0x07e9); cpu->regs.ecx=(cpu->regs.ecx&0xffff0000u)|0x051e; cpu->regs.edx=(cpu->regs.edx&0xffff0000u)|0x0005; set_cf(cpu,0); return TRUE;
         case 0x2c: cpu->regs.ecx=(cpu->regs.ecx&0xffff0000u)|0x1200; cpu->regs.edx&=0xffff0000u; set_cf(cpu,0); return TRUE;
+        case 0x2e: set_cf(cpu,0); return TRUE; /* Set disk-write verification. */
         case 0x2f: cpu->regs.es=m->dta_seg; cpu->regs.ebx=(cpu->regs.ebx&0xffff0000u)|m->dta_off; set_cf(cpu,0); return TRUE;
         case 0x30: set_ax(cpu,0x0614); set_cf(cpu,0); return TRUE; /* NEC DOS 6.20-ish */
         case 0x35: { u8 vec=al(cpu); u32 ivt=(u32)vec*4u; u16 off=(u16)(m->mem[ivt]|((u16)m->mem[ivt+1]<<8)); u16 seg=(u16)(m->mem[ivt+2]|((u16)m->mem[ivt+3]<<8)); cpu->regs.es=seg; cpu->regs.ebx=(cpu->regs.ebx&0xffff0000u)|off; m->int_vec_seg[vec]=seg; m->int_vec_off[vec]=off; set_cf(cpu,0); return TRUE; }
         case 0x3b: { char p[HDI_MAX_PATH]; dos_path_from_guest(m,p,sizeof(p),get_ds(cpu),get_dx(cpu)); if(p[0]) snprintf(m->cwd,sizeof(m->cwd),"%s",p); set_cf(cpu,0); return TRUE; }
         case 0x47: { u32 dst=phys(get_ds(cpu),(u16)cpu->regs.esi); const char *c=m->cwd[0]?m->cwd:"VG2"; strncpy((char*)m->mem+dst,c,63); m->mem[dst+63]=0; set_cf(cpu,0); return TRUE; }
+        case 0x52: { /* DOS list of lists: ES:BX, first MCB at ES:[BX-2]. */
+            u32 info = phys(PC98_DOS_INFO_SEG, PC98_DOS_INFO_OFF);
+            m->mem[info - 2] = PC98_DOS_FIRST_MCB_SEG & 0xffu;
+            m->mem[info - 1] = PC98_DOS_FIRST_MCB_SEG >> 8;
+            cpu->regs.es = PC98_DOS_INFO_SEG;
+            cpu->regs.ebx = (cpu->regs.ebx & 0xffff0000u) | PC98_DOS_INFO_OFF;
+            set_cf(cpu,0);
+            return TRUE;
+        }
+        case 0x62: cpu->regs.ebx=(cpu->regs.ebx&0xffff0000u)|m->psp_seg; set_cf(cpu,0); return TRUE;
         case 0x3d: { char p[HDI_MAX_PATH]; dos_path_from_guest(m,p,sizeof(p),get_ds(cpu),get_dx(cpu)); HDIFile*f=m->hdi_mounted?hdi_find(&m->hdi,p):NULL; int h=f?alloc_handle(m,f):-1; if(h<0){set_ax(cpu,2);set_cf(cpu,1);} else {set_ax(cpu,(u16)h);set_cf(cpu,0); fprintf(stderr,"DOS open %s -> %d\n",p,h);} return TRUE; }
         case 0x3e: { int h=get_bx(cpu); if(h>=5&&h<16)m->dos_handles[h].used=0; set_cf(cpu,0); return TRUE; }
         case 0x3f: { int h=get_bx(cpu); u16 cnt=get_cx(cpu); u32 dst=phys(get_ds(cpu),get_dx(cpu)); if(h>=0&&h<16&&m->dos_handles[h].used){ HDIFile*f=m->dos_handles[h].file; u32 rem=f->size-m->dos_handles[h].pos; if(cnt>rem)cnt=(u16)rem; if(dst+cnt>PC98_MEM_SIZE) cnt=(u16)(PC98_MEM_SIZE-dst); int got=hdi_read_file(&m->hdi,f,m->dos_handles[h].pos,m->mem+dst,cnt); if(got<0){set_ax(cpu,5);set_cf(cpu,1);} else {pc98_apply_sound_mode(m,f,m->dos_handles[h].pos,m->mem+dst,(u32)got); m->dos_handles[h].pos+=(u32)got; set_ax(cpu,(u16)got); set_cf(cpu,0);} } else {set_ax(cpu,6);set_cf(cpu,1);} return TRUE; }
@@ -1917,13 +2040,52 @@ BOOL pc98_interrupt(CPUState *cpu, u8 vector){
             if(!tracked){ set_cf(cpu,0); }
             else if(pc98_dos_mem_resize(m, cpu->regs.es, req, &maxp)){ set_cf(cpu,0); }
             else { ok=0; set_ax(cpu,8); cpu->regs.ebx=(cpu->regs.ebx&0xffff0000u)|maxp; set_cf(cpu,1); }
+            if(ok && cpu->regs.es == m->psp_seg){
+                if(!tracked && m->dos_mem_block_count==1 &&
+                   !m->dos_mem_blocks[0].used){
+                    pc98_dos_mem_reset(m,(u16)(m->psp_seg+req+1u),m->d6_seg);
+                }
+                u32 psp = phys(m->psp_seg, PC98_PSP_NEXT_SEG_OFF);
+                u32 mcb = phys((u16)(m->psp_seg - 1), PC98_MCB_SIZE_OFF);
+                u16 end = (u16)(m->psp_seg + req);
+                m->mem[psp] = end & 0xffu;
+                m->mem[psp + 1] = end >> 8;
+                m->mem[mcb] = req & 0xffu;
+                m->mem[mcb + 1] = req >> 8;
+            }
             if(getenv("PC98_TRACE_DOS_MEM")) fprintf(stderr,"DOSMEM RESIZE seg=%04X req=%04X tracked=%d -> %s max=%04X cs:ip=%04X:%04X\n",cpu->regs.es,req,tracked,ok?"OK":"FAIL",maxp,cpu->regs.cs,(unsigned)(cpu->regs.eip&0xffff));
             return TRUE;
         }
         case 0x42: { int h=get_bx(cpu); if(h>=0&&h<16&&m->dos_handles[h].used){ s32 off=(s32)((get_cx(cpu)<<16)|get_dx(cpu)); u32 np=0; u8 wh=al(cpu); HDIFile*f=m->dos_handles[h].file; if(wh==0)np=off; else if(wh==1)np=m->dos_handles[h].pos+off; else if(wh==2)np=f->size+off; if(np>f->size)np=f->size; m->dos_handles[h].pos=np; set_ax(cpu,(u16)np); cpu->regs.edx=(cpu->regs.edx&0xffff0000u)|(np>>16); set_cf(cpu,0);} else {set_ax(cpu,6);set_cf(cpu,1);} return TRUE; }
         case 0x4e: { char p[HDI_MAX_PATH]; dos_path_from_guest(m,p,sizeof(p),get_ds(cpu),get_dx(cpu)); m->find_index=-1; for(int i=0;i<m->hdi.count;i++){ if(wildcard_match(p,m->hdi.files[i].path)){ m->find_index=i; fill_dta(m,&m->hdi.files[i]); set_cf(cpu,0); return TRUE; } } set_ax(cpu,18); set_cf(cpu,1); return TRUE; }
         case 0x4f: { if(m->find_index>=0){ for(int i=m->find_index+1;i<m->hdi.count;i++){ if(m->hdi.files[i].path[0]){ m->find_index=i; fill_dta(m,&m->hdi.files[i]); set_cf(cpu,0); return TRUE; } } } set_ax(cpu,18); set_cf(cpu,1); return TRUE; }
-        case 0x4b: { char p[HDI_MAX_PATH], q[HDI_MAX_PATH]; dos_path_from_guest(m,p,sizeof(p),get_ds(cpu),get_dx(cpu)); resolve_exec_name(m,p,q,sizeof(q)); HDIFile*f=m->hdi_mounted?hdi_find(&m->hdi,q):NULL; if(f && load_hdi_program_file(m,q,f)){ set_ax(cpu,0); set_cf(cpu,0); } else { fprintf(stderr,"DOS exec failed: %s\n",q); set_ax(cpu,2); set_cf(cpu,1); } return TRUE; }
+        case 0x4b: {
+            char path[HDI_MAX_PATH], resolved[HDI_MAX_PATH];
+            dos_path_from_guest(m,path,sizeof(path),get_ds(cpu),get_dx(cpu));
+            resolve_exec_name(m,path,resolved,sizeof(resolved));
+
+            HDIFile *file=m->hdi_mounted?hdi_find(&m->hdi,resolved):NULL;
+            u8 signature[2]={0};
+            int is_com=file && hdi_read_file(&m->hdi,file,0,signature,sizeof(signature))==sizeof(signature) &&
+                !((signature[0]=='M' && signature[1]=='Z') ||
+                  (signature[0]=='Z' && signature[1]=='M'));
+            if(is_com && exec_com_child(m,file,cpu)){
+                set_ax(cpu,0);
+                set_cf(cpu,0);
+                return TRUE;
+            }
+            if(file && load_hdi_program_file(m,resolved,file)){
+                set_ax(cpu,0);
+                set_cf(cpu,0);
+                return TRUE;
+            }
+
+            fprintf(stderr,"DOS exec failed: %s\n",resolved);
+            set_ax(cpu,2);
+            set_cf(cpu,1);
+            return TRUE;
+        }
+        case 0x4d: set_ax(cpu,0); set_cf(cpu,0); return TRUE;
         case 0x31: { /* terminate and stay resident: DX = paragraphs to keep */
             u16 keep=get_dx(cpu);
             if(keep < 0x11u) keep = 0x11u;
@@ -1967,9 +2129,9 @@ BOOL pc98_interrupt(CPUState *cpu, u8 vector){
         case 0x04:
         case 0x08:
             set_cf(cpu,0); return TRUE;
-        case 0x02:
-        case 0x03: { /* DS:DX path -> ES:BX buffer, CX max bytes or whole file if CX=0 */
-            dos_path_from_guest(m,p,sizeof(p),get_ds(cpu),get_dx(cpu));
+        case 0x03:
+        case 0x02: { /* DS:DX path -> ES:BX buffer, CX max bytes or whole file if CX=0 */
+            mimic_path(m,cpu,p,sizeof(p));
             HDIFile*f=m->hdi_mounted?hdi_find(&m->hdi,p):NULL;
             if(!f){ set_ax(cpu,2); set_cf(cpu,1); fprintf(stderr,"INT D3 load missing %s\n",p); return TRUE; }
             u32 dst=phys(cpu->regs.es,(u16)cpu->regs.ebx);
@@ -1985,7 +2147,7 @@ BOOL pc98_interrupt(CPUState *cpu, u8 vector){
             return TRUE;
         }
         case 0x05: { /* AL=00 size query, AL=01 existence query */
-            dos_path_from_guest(m,p,sizeof(p),get_ds(cpu),get_dx(cpu));
+            mimic_path(m,cpu,p,sizeof(p));
             HDIFile*f=m->hdi_mounted?hdi_find(&m->hdi,p):NULL;
             if(!f){ set_ax(cpu,0xffff); cpu->regs.edx=(cpu->regs.edx&0xffff0000u)|0xffffu; set_cf(cpu,1); fprintf(stderr,"INT D3 size missing %s\n",p); return TRUE; }
             set_ax(cpu,(u16)f->size); cpu->regs.edx=(cpu->regs.edx&0xffff0000u)|(u16)(f->size>>16); set_cf(cpu,0);
@@ -2036,9 +2198,12 @@ BOOL pc98_interrupt(CPUState *cpu, u8 vector){
     case 0x29: /* DOS fast console output */
         pc98_text_putc(m, (u8)cpu->regs.eax);
         return TRUE;
+    case 0x33: /* No DOS mouse driver. */
+        set_ax(cpu,0);
+        return TRUE;
     case 0x18: /* PC-98 BIOS: keyboard and CRT display control */
         switch(ah(cpu)){
-        case 0x04: { u8 group=al(cpu); set_ah(cpu, group<10 ? m->key_groups[group] : 0); return TRUE; }
+        case 0x04: { u8 group=al(cpu); set_ah(cpu, group<PC98_KEY_GROUP_COUNT ? m->key_groups[group] : 0); return TRUE; }
         case 0x0A: /* set text screen mode: AL bit0 = 40 columns, bit1 = 20 lines */
             m->text.col40 = (u8)(al(cpu) & 1u);
             m->text_screen_mode = al(cpu);
@@ -2161,6 +2326,8 @@ static int pegc_port_read(PC98 *m, u16 port, u32 *out){
 u32 pc98_port_read(u16 port, u32 size){
     PC98 *m=g_machine; if(!m) return 0xff;
     if(m->djgpp_mode){ u32 v; if(pegc_port_read(m, port, &v)) return v; }
+    u8 input_value;
+    if(pc98_input_port_read(m, port, &input_value)) return input_value;
     if(port >= 0x4A0 && port <= 0x4AF){
         u16 v = m->egc_raw[(port >> 1u) & 7u];
         if(size == 1) return (port & 1) ? (v >> 8) : (v & 0xff);
@@ -2218,6 +2385,9 @@ u32 pc98_port_read(u16 port, u32 size){
     case 0x18E: return pc98_opna_read(&m->opna, 1, 1, m->cpu.cycle_count);
     case 0x288: return pc98_opna_read(&m->opna, 0, 0, m->cpu.cycle_count);
     case 0x28A: return pc98_opna_read(&m->opna, 0, 1, m->cpu.cycle_count);
+    /* Roland MPU-PC98II: data and command/status. */
+    case MPU_DATA_C0: case MPU_DATA_E0: return pc98_midi_read(m->midi);
+    case MPU_STATUS_C0: case MPU_STATUS_E0: return pc98_midi_status(m->midi);
     case 0xA4: return m->display_page & 1u; /* display page */
     case 0xA6: return m->access_page & 1u; /* CPU access page */
     default: return 0xff;
@@ -2244,6 +2414,7 @@ void pc98_port_write(u16 port, u32 value, u32 size){
     PC98 *m=g_machine; (void)size; if(!m) return; u8 v=(u8)value;
     if(getenv("PC98_TRACE_PORTS")) fprintf(stderr,"OUT %04X %02X cs:ip=%04X:%04X\n", port, v, m->cpu.regs.cs, (unsigned)(m->cpu.regs.eip&0xffff));
     if(m->djgpp_mode && pegc_port_write(m, port, v)) return;
+    if(pc98_input_port_write(m, port, v)) return;
     if(port >= 0x4A0 && port <= 0x4AF){
         if(size == 1) pc98_egc_write_reg_byte(m, port, v);
         else pc98_egc_write_reg(m, (u16)(port & 0xFFFEu), (u16)value);
@@ -2254,6 +2425,8 @@ void pc98_port_write(u16 port, u32 value, u32 size){
     case 0x18A: case 0x28A: pc98_opna_write(&m->opna, 0, 1, v, m->cpu.cycle_count); return;
     case 0x18C: pc98_opna_write(&m->opna, 1, 0, v, m->cpu.cycle_count); return;
     case 0x18E: pc98_opna_write(&m->opna, 1, 1, v, m->cpu.cycle_count); return;
+    case MPU_DATA_C0: case MPU_DATA_E0: pc98_midi_write(m->midi, v); return;
+    case MPU_STATUS_C0: case MPU_STATUS_E0: pc98_midi_cmd(m->midi, v); return;
     case 0x00: pc98_pic_command(m,0,v); return;
     case 0x02: m->pic_imr[0]=v; return;
     case 0x08: pc98_pic_command(m,1,v); return;
@@ -2448,6 +2621,50 @@ static int pc98_try_deliver_crtv_irq(PC98 *m){
     return 1;
 }
 
+static int pc98_try_deliver_key_irq(PC98 *m){
+    if(!m->key_uart_ready || !(m->pic_irr[0] & PC98_PIC_KEY_IRQ)) return 0;
+    if(m->pic_isr[0] & PC98_PIC_KEY_IRQ) return 0;
+    if(m->pic_imr[0] & PC98_PIC_KEY_IRQ) return 0;
+    if(!(m->cpu.regs.eflags & 0x200u)) return 0;
+    if(!pc98_raise_irq_vector(m, PC98_INT_KEYBOARD_IRQ)) return 0;
+
+    m->pic_irr[0] &= (u8)~PC98_PIC_KEY_IRQ;
+    m->pic_isr[0] |= PC98_PIC_KEY_IRQ;
+    return 1;
+}
+
+static int pc98_try_deliver_mouse_irq(PC98 *m){
+    if(m->mouse_port_c & 0x10u){
+        return 0;
+    }
+
+    u32 rate = 120u >> (m->mouse_rate & 3u);
+    u64 interval = (u64)(m->cpu_hz / (double)rate);
+    if(!interval){
+        interval = 1;
+    }
+    if(!m->mouse_next_irq_cycle){
+        m->mouse_next_irq_cycle = m->cpu.cycle_count + interval;
+        return 0;
+    }
+    if(m->cpu.cycle_count < m->mouse_next_irq_cycle){
+        return 0;
+    }
+
+    m->mouse_next_irq_cycle += interval;
+    m->pic_irr[1] |= PC98_PIC_MOUSE_IRQ;
+    if(m->pic_isr[1] & PC98_PIC_MOUSE_IRQ) return 0;
+    if(m->pic_imr[1] & PC98_PIC_MOUSE_IRQ) return 0;
+    if(m->pic_imr[0] & PC98_PIC_CASCADE_IRQ) return 0;
+    if(!(m->cpu.regs.eflags & 0x200u)) return 0;
+    if(!pc98_raise_irq_vector(m, PC98_INT_MOUSE_IRQ)) return 0;
+
+    m->pic_irr[1] &= (u8)~PC98_PIC_MOUSE_IRQ;
+    m->pic_isr[1] |= PC98_PIC_MOUSE_IRQ;
+    m->pic_isr[0] |= PC98_PIC_CASCADE_IRQ;
+    return 1;
+}
+
 /* The sound board sits on IRQ 12, slave PIC input 4, vector 14h.  FMP3's song
    clock is one tick per OPNA timer overflow, so this is the interrupt the
    opening's music-synchronised waits are counted in.  The board requests the
@@ -2510,6 +2727,8 @@ static void pc98_run_cpu_until(PC98 *m, u64 target_cycle, unsigned safety){
         }
         pc98_try_deliver_crtv_irq(m);
         pc98_try_deliver_fm_irq(m);
+        pc98_try_deliver_key_irq(m);
+        pc98_try_deliver_mouse_irq(m);
     }
 }
 
@@ -2638,7 +2857,7 @@ static int pc98_mount_host_dir_for_program(PC98*m,const char*program_path){
     return m->hdi.count>0;
 }
 
-int pc98_mount_hdi(PC98*m,const char*path){ if(m->hdi_mounted) hdi_unmount(&m->hdi); if(!hdi_mount(&m->hdi,path)) return 0; m->hdi_mounted=1; m->hdi_from_host=0; strcpy(m->cwd,"VG2"); hdi_list(&m->hdi); return 1; }
+int pc98_mount_hdi(PC98*m,const char*path){ if(m->hdi_mounted) hdi_unmount(&m->hdi); if(!hdi_mount(&m->hdi,path)) return 0; m->hdi_mounted=1; m->hdi_from_host=0; m->sound_enabled=1; m->cwd[0]=0; hdi_list(&m->hdi); return 1; }
 
 static int load_hdi_program_file(PC98*m,const char*name,HDIFile*f){
     u8 *buf=NULL; u32 len=0;
@@ -2657,6 +2876,27 @@ static int load_hdi_program_file(PC98*m,const char*name,HDIFile*f){
    the driver where it belongs. */
 
 static void pc98_setup_com_psp(PC98 *m, u16 psp_seg, u16 top_seg, const char *tail){
+    u16 current_mcb = (u16)(psp_seg - 1u);
+    u16 system_size = (u16)(current_mcb - PC98_DOS_FIRST_MCB_SEG - 1u);
+    u32 system = phys(PC98_DOS_FIRST_MCB_SEG, 0);
+    u32 current = phys(current_mcb, 0);
+
+    /* MIMIC walks DOS's MCB chain to detect an existing resident copy. */
+    memset(m->mem + system, 0, 16);
+    m->mem[system] = 'M';
+    m->mem[system + 1] = PC98_DOS_SYSTEM_OWNER & 0xffu;
+    m->mem[system + 2] = PC98_DOS_SYSTEM_OWNER >> 8;
+    m->mem[system + 3] = system_size & 0xffu;
+    m->mem[system + 4] = system_size >> 8;
+
+    memset(m->mem + current, 0, 16);
+    m->mem[current] = 'Z';
+    m->mem[current + 1] = psp_seg & 0xffu;
+    m->mem[current + 2] = psp_seg >> 8;
+    u16 current_size = (u16)(top_seg - psp_seg);
+    m->mem[current + 3] = current_size & 0xffu;
+    m->mem[current + 4] = current_size >> 8;
+
     u32 p = phys(psp_seg,0);
     if(p + 0x100 >= PC98_MEM_SIZE) return;
     memset(m->mem+p, 0, 0x100);
@@ -2718,28 +2958,71 @@ static u16 pc98_load_resident_driver(PC98 *m, const char *path, const char *tail
     return keep;
 }
 
+static int exec_com_child(PC98 *m, HDIFile *file, CPUState *cpu){
+    u16 child_seg=0;
+    u16 max_paras=0;
+    if(!pc98_dos_mem_alloc(m,PC98_COM_BLOCK_PARAS,&child_seg,&max_paras)){
+        return 0;
+    }
+
+    char tail[128]={0};
+    u32 params=phys(cpu->regs.es,get_bx(cpu));
+    u16 tail_off=(u16)(m->mem[params+2] | ((u16)m->mem[params+3]<<8));
+    u16 tail_seg=(u16)(m->mem[params+4] | ((u16)m->mem[params+5]<<8));
+    u32 tail_addr=phys(tail_seg,tail_off);
+    unsigned tail_len=m->mem[tail_addr];
+    if(tail_len>=sizeof(tail)){
+        tail_len=sizeof(tail)-1u;
+    }
+    memcpy(tail,m->mem+tail_addr+1,tail_len);
+    tail[tail_len]=0;
+
+    u16 parent_top=m->resident_top;
+    m->resident_top=child_seg;
+    u16 keep=pc98_load_resident_driver(m,file->path,tail);
+    if(keep){
+        return 1;
+    }
+
+    pc98_dos_mem_free(m,child_seg);
+    m->resident_top=parent_top;
+    return 1;
+}
+
 void pc98_set_cpu_hz(PC98 *m, double hz){
     m->cpu_hz = hz;
     pc98_opna_set_clocks(&m->opna, hz, m->opna.sample_rate);
 }
 
+int pc98_load_sf2(PC98 *m, const char *path){
+    PC98Midi *midi = pc98_midi_create(path, m->opna.sample_rate);
+    if(!midi){
+        return 0;
+    }
+
+    pc98_midi_destroy(m->midi);
+    m->midi = midi;
+    return 1;
+}
+
 void pc98_set_audio_rate(PC98 *m, unsigned rate){
     pc98_opna_set_clocks(&m->opna, m->cpu_hz, rate);
+    pc98_midi_set_rate(m->midi, rate);
 }
 
 void pc98_render_audio(PC98 *m, s16 *out, unsigned frames){
-    if(!m->sound_enabled){ memset(out, 0, (size_t)frames * 4u); return; }
-    pc98_opna_render(&m->opna, out, frames);
+    memset(out, 0, (size_t)frames * 4u);
+    if(m->sound_enabled){
+        pc98_opna_render(&m->opna, out, frames);
+    }
+    pc98_midi_render(m->midi, out, frames);
 }
 
 int pc98_load_sound_drivers(PC98 *m){
     if(!m->hdi_mounted) return 0;
     if(!m->resident_top) m->resident_top = 0x0050;
-    /* HDVG2.BAT also loads MIMIC, TGL's memory server, ahead of these.  It
-       wants DOS internals this HLE does not have (the list of lists from
-       INT 21h AH=52h) and, half-installed, takes the game's video with it;
-       FMP3 keeps time and plays without it. */
     static const struct { const char *path; const char *tail; } chain[] = {
+        { "VG2\\MIMIC.COM",  " -p"    },
         { "VG2\\FMP3.COM",    " -2 -m" },
         { "VG2\\PCM4DRV.COM", ""       },
     };
@@ -2751,6 +3034,56 @@ int pc98_load_sound_drivers(PC98 *m){
     fprintf(stderr,"resident drivers: %d loaded, free memory starts at %04X\n",
             loaded, m->resident_top);
     return loaded;
+}
+
+static HDIFile *config_shell(HDI *h){
+    HDIFile *config=hdi_find(h,"CONFIG.SYS");
+    u8 *data=NULL;
+    u32 len=0;
+    if(!config || !hdi_read_file_all(h,config,&data,&len)){
+        return NULL;
+    }
+
+    HDIFile *shell=NULL;
+    for(u32 pos=0;pos<len;){
+        while(pos<len && (data[pos]==' ' || data[pos]=='\t')){
+            pos++;
+        }
+        u32 start=pos;
+        while(pos<len && data[pos]!='=' && data[pos]!='\r' && data[pos]!='\n'){
+            pos++;
+        }
+        if(pos>=len || data[pos]!='=' || pos-start!=5 ||
+           strncasecmp((const char *)data+start,"shell",5)!=0){
+            while(pos<len && data[pos]!='\n'){
+                pos++;
+            }
+            pos++;
+            continue;
+        }
+
+        pos++;
+        while(pos<len && (data[pos]==' ' || data[pos]=='\t')){
+            pos++;
+        }
+        u32 end=pos;
+        while(end<len && data[end]!=' ' && data[end]!='\t' &&
+              data[end]!='\r' && data[end]!='\n'){
+            end++;
+        }
+        char path[HDI_MAX_PATH];
+        u32 size=end-pos;
+        if(size>=sizeof(path)){
+            size=sizeof(path)-1u;
+        }
+        memcpy(path,data+pos,size);
+        path[size]=0;
+        shell=hdi_find(h,path);
+        break;
+    }
+
+    free(data);
+    return shell;
 }
 
 int pc98_boot_hdi(PC98*m){
@@ -2766,14 +3099,44 @@ int pc98_boot_hdi(PC98*m){
         tail = " f:vg2op.exe";
         if(!f){ f=hdi_find(&m->hdi,"VG2\\VG2OP.EXE"); tail = NULL; }
         if(!f) f=hdi_find(&m->hdi,"VG2\\VG_MENU.EXE");
+        if(f){
+            strcpy(m->cwd,"VG2");
+        } else {
+            f=config_shell(&m->hdi);
+        }
     }
     if(!f)return 0;
     if(!load_hdi_program_file(m,f->path,f)) return 0;
-    if(tail) setup_psp_tail(m, tail);
+    if(tail) setup_psp_tail(m, tail, f->path);
     return 1;
 }
 
 int pc98_load_program_bytes(PC98*m,const char*name,const u8*buf,u32 len){
+    if(len<2 || !((buf[0]=='M'&&buf[1]=='Z')||
+                  (buf[0]=='Z'&&buf[1]=='M'))){
+        if(!len || len>PC98_MEM_SIZE-phys(0x0050,0x0100)){
+            return 0;
+        }
+
+        memset(m->mem,0,PC98_MEM_SIZE);
+        install_default_interrupt_stubs(m);
+        pc98_egc_reset(m);
+        pc98_gdc_init(m);
+        pc98_text_reset(&m->text);
+        pc98_reapply_gdc_clock(m);
+        m->psp_seg=0x0050;
+        m->load_seg=m->psp_seg;
+        u16 program_end=(u16)(m->psp_seg+((len+0x010Fu)>>4)+1u);
+        pc98_dos_mem_reset(m,program_end,m->d6_seg);
+        setup_psp_tail(m,NULL,name);
+        memcpy(m->mem+phys(m->load_seg,0x0100),buf,len);
+        setup_com_regs(m);
+        snprintf(m->program_path,sizeof(m->program_path),"%s",name);
+        fprintf(stderr,"loaded disk COM %s (%u bytes) at %04X:0100\n",
+                name,len,m->load_seg);
+        return 1;
+    }
+
     /* VG2's launcher, character-select, portrait, and versus executables
        communicate through the resident INT D6 block.  A real DOS EXEC leaves
        that resident allocation intact; the HLE's destructive child loader
@@ -2792,7 +3155,6 @@ int pc98_load_program_bytes(PC98*m,const char*name,const u8*buf,u32 len){
         preserve_d6 = 1;
     }
     if(len<28)return 0;
-    if(!((buf[0]=='M'&&buf[1]=='Z')||(buf[0]=='Z'&&buf[1]=='M'))) return 0;
     #define BH16(o) ((u16)(buf[(o)] | (buf[(o)+1]<<8)))
     u16 last=BH16(2),pages=BH16(4),reloc_count=BH16(6),hdr_paras=BH16(8),minalloc=BH16(10);
     u16 ss=BH16(14),sp=BH16(16),ip=BH16(20),cs=BH16(22),reltab=BH16(24);
@@ -2812,6 +3174,7 @@ int pc98_load_program_bytes(PC98*m,const char*name,const u8*buf,u32 len){
         memset(m->int_vec_seg,0,sizeof(m->int_vec_seg));
         install_default_interrupt_stubs(m);
     } else {
+        retire_program_vectors(m,resident_top);
         /* The IVT itself sits below the residents, but the IRET the unused
            vectors point at does not. */
         m->mem[0xF0100] = 0xCF;
@@ -2824,7 +3187,14 @@ int pc98_load_program_bytes(PC98*m,const char*name,const u8*buf,u32 len){
     } else {
         fprintf(stderr,"DOS EXEC preserved GDC/EGC/page hardware for %s\n",name);
     }
+    /* The skipped DOS parent would retire its one-shot CRT request before
+       starting the next child. */
+    m->gdc_crtv_irq_armed = 0;
+    m->gdc_crtv_irq_pending = 0;
+    m->pic_irr[0] &= (u8)~PC98_PIC_CRT_IRQ;
     memset(m->dos_handles,0,sizeof(m->dos_handles));
+    m->psp_seg = resident_top ? (u16)(resident_top + PC98_ENV_PARAS + 2) : 0x0060;
+    m->load_seg=(u16)(m->psp_seg+0x10);
     {   /* Keep the DOS heap above both the residents and this image. */
         u32 image_paras = (image_size + 15u) >> 4;
         u32 heap = (u32)m->load_seg + image_paras + (u32)minalloc + 0x40u;
@@ -2838,9 +3208,7 @@ int pc98_load_program_bytes(PC98*m,const char*name,const u8*buf,u32 len){
     }
     m->dta_seg=0; m->dta_off=0x80; m->find_index=-1;
     m->d7_exec_path[0]=0;
-    m->psp_seg = resident_top ? resident_top : 0x0050;
-    m->load_seg=(u16)(m->psp_seg+0x10);
-    setup_psp_tail(m, NULL);
+    setup_psp_tail(m, NULL, name);
     u32 base=phys(m->load_seg,0);
     memcpy(m->mem+base,buf+header_size,MIN(image_size,PC98_MEM_SIZE-base));
     for(u16 i=0;i<reloc_count;i++){
