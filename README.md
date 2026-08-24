@@ -32,7 +32,9 @@ The supplied NP2Kai source was consulted, especially `vram/makegrph.c`; NP2Kai w
   one 56.42Hz vertical period, so this decides how much work the guest gets
   between retraces.  VG2's opening needs a 386-class machine; above about
   16MHz it is display-locked and plays identically, and higher values only
-  shorten loading.
+  shorten loading.  The interpreter manages roughly 10 emulated MHz on a
+  modern host, so 16MHz runs a little under the 56.42Hz frame rate; lower
+  clocks trade fidelity for speed.
 - `--fm-driver` / `--no-fm-driver`: load `FMP3.COM` and `PCM4DRV.COM` from the
   mounted image as resident TSRs, the way `HDVG2.BAT` does, and emulate the
   PC-9801-86 sound board they drive.  (`MIMIC.COM`, the third driver in that
