@@ -1933,10 +1933,29 @@ BOOL pc98_interrupt(CPUState *cpu, u8 vector){
     case 0x29: /* DOS fast console output */
         pc98_text_putc(m, (u8)cpu->regs.eax);
         return TRUE;
-    case 0x18: /* PC-98 BIOS/keyboard subset */
-        if(ah(cpu)==0x04){ u8 group=al(cpu); set_ah(cpu, group<10 ? m->key_groups[group] : 0); return TRUE; }
-        if(ah(cpu)==0x00 || ah(cpu)==0x06 || ah(cpu)==0x0D || ah(cpu)==0x40){ set_cf(cpu,0); return TRUE; }
-        return TRUE;
+    case 0x18: /* PC-98 BIOS: keyboard and CRT display control */
+        switch(ah(cpu)){
+        case 0x04: { u8 group=al(cpu); set_ah(cpu, group<10 ? m->key_groups[group] : 0); return TRUE; }
+        case 0x0A: /* set text screen mode: AL bit0 = 40 columns, bit1 = 20 lines */
+            m->text.col40 = (u8)(al(cpu) & 1u);
+            m->text_screen_mode = al(cpu);
+            set_cf(cpu,0); return TRUE;
+        case 0x0B: /* report text screen mode */
+            set_al(cpu, m->text_screen_mode);
+            set_cf(cpu,0); return TRUE;
+        /* 0Ch/0Dh gate the character layer over the graphics planes.  VG2's
+           opening leaves a reverse-video mask in text VRAM that windows the
+           panning CGs, then calls 0Dh to drop it for the full-width title and
+           character cards and 0Ch to bring it back. */
+        case 0x0C: m->text_layer_visible = 1; set_cf(cpu,0); return TRUE;
+        case 0x0D: m->text_layer_visible = 0; set_cf(cpu,0); return TRUE;
+        case 0x11: m->cursor_visible = 1; m->text.cursor_enable = 1; set_cf(cpu,0); return TRUE;
+        case 0x12: m->cursor_visible = 0; m->text.cursor_enable = 0; set_cf(cpu,0); return TRUE;
+        case 0x13: { u16 pos=get_dx(cpu); m->cursor_x=(int)(pos%80u); m->cursor_y=(int)(pos/80u); set_cf(cpu,0); return TRUE; }
+        case 0x40: m->show_graphics = 1; set_cf(cpu,0); return TRUE;
+        case 0x41: m->show_graphics = 0; set_cf(cpu,0); return TRUE;
+        default: set_cf(cpu,0); return TRUE;
+        }
     case 0xDC: /* PC-98 text BIOS subset used by uploaded gfx.c */
         if(ah(cpu)==0x00){ pc98_text_putc(m, dl(cpu)); return TRUE; }
         if(ah(cpu)==0x03){ m->cursor_x=dl(cpu); m->cursor_y=dh(cpu); return TRUE; }
