@@ -63,7 +63,12 @@ static void render_graphics_line_state(PC98 *m, int y, u32 *dst,
                                        u8 page_no,
                                        u8 vram[2][4][PC98_GFX_PLANE_STRIDE],
                                        u8 pal[16][3]){
-    for(unsigned x=0;x<PC98_GFX_W;x++) dst[x]=rgb32(m->screen,0,0,0);
+    /* One SDL_MapRGB per palette entry, not per pixel: this runs for every
+       one of the 400 rasters of every frame. */
+    u32 lut[16];
+    for(unsigned i=0;i<16;i++) lut[i]=rgb32(m->screen,pal[i][0],pal[i][1],pal[i][2]);
+    u32 black = rgb32(m->screen,0,0,0);
+    for(unsigned x=0;x<PC98_GFX_W;x++) dst[x]=black;
     if(!m->show_graphics) return;
     if(!active_lines){
         active_lines = PC98_GFX_H;
@@ -102,7 +107,7 @@ static void render_graphics_line_state(PC98 *m, int y, u32 *dst,
             int bit=7-b;
             u8 ci=((p0>>bit)&1)|(((p1>>bit)&1)<<1)|(((p2>>bit)&1)<<2)|(((p3>>bit)&1)<<3);
             unsigned x = xb*8u + (unsigned)b;
-            if(x < PC98_GFX_W) dst[x]=rgb32(m->screen,pal[ci][0],pal[ci][1],pal[ci][2]);
+            if(x < PC98_GFX_W) dst[x]=lut[ci];
         }
     }
 }
@@ -252,10 +257,16 @@ void pc98_render(PC98*m){
     u32 row[PC98_GFX_W];
     text_palette(m, text_pal);
     SDL_LockSurface(m->screen);
+    unsigned stride = (unsigned)m->screen->pitch / 4u;
     for(unsigned y=0; y<PC98_GFX_H; y++){
         render_compose_line(m, y, row, text_pal);
-        for(unsigned x=0; x<PC98_GFX_W; x++){
-            rect(m,(int)x*m->scale,(int)y*m->scale,m->scale,m->scale,row[x]);
+        if(m->scale == 1){
+            /* Unscaled output is one composed line per surface line. */
+            memcpy((u32*)m->screen->pixels + (size_t)y*stride, row, sizeof(row));
+        } else {
+            for(unsigned x=0; x<PC98_GFX_W; x++){
+                rect(m,(int)x*m->scale,(int)y*m->scale,m->scale,m->scale,row[x]);
+            }
         }
     }
     SDL_UnlockSurface(m->screen);
