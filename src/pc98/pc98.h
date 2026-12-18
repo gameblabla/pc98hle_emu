@@ -37,6 +37,8 @@ enum PC98GdcMode1 {
     PC98_GDC_MODE1_BIOS = 0x98,
 };
 
+enum { PC98_DISK_B_MAX = 16, HDI_IMAGE_PATH = 512 };
+
 typedef struct {
     CPUState cpu;
     u8 *mem;
@@ -163,10 +165,15 @@ typedef struct {
        there once the boot disk has started them. */
     HDI hdib;
     int hdib_mounted;
+    /* Drive B: disk changer: every image given for B:, the one inserted. */
+    char hdib_paths[PC98_DISK_B_MAX][HDI_IMAGE_PATH];
+    int hdib_count;
+    int hdib_cur;
     int hdi_from_host;
     char cwd[HDI_MAX_PATH];
     struct { HDIFile *file; u32 pos; int used; } dos_handles[16];
     u16 dos_alloc_next;
+    u8 dos_alloc_strategy;     /* INT 21h AX=5801h: 0 first, 1 best, 2 last fit */
     u16 dos_mem_limit;
     unsigned dos_mem_block_count;
     struct { u16 seg; u16 paras; u8 used; } dos_mem_blocks[PC98_DOS_MEM_BLOCKS];
@@ -286,6 +293,7 @@ void pc98_set_gdc_clock(PC98 *m, enum PC98GdcClock clock);
 void pc98_destroy(PC98 *m);
 int pc98_mount_hdi(PC98 *m, const char *path);
 int pc98_mount_hdi_b(PC98 *m, const char *path);
+int pc98_swap_disk_b(PC98 *m);
 int pc98_boot_hdi(PC98 *m);
 void pc98_set_cpu_hz(PC98 *m, double hz);
 int pc98_load_sf2(PC98 *m, const char *path);

@@ -15,6 +15,7 @@ typedef struct {
     /* Non-NULL only for host-directory fallback files.  Files inside an HDI
        are streamed from the image using cluster chains and are not cached. */
     u8 *data;
+    u32 cap;      /* bytes allocated at data; written files live in RAM */
 } HDIFile;
 
 typedef struct {
@@ -44,5 +45,7 @@ void hdi_unmount(HDI *h);
 HDIFile *hdi_find(HDI *h, const char *dos_path);
 int hdi_read_file(HDI *h, const HDIFile *f, u32 pos, u8 *dst, u32 len);
 int hdi_read_file_all(HDI *h, const HDIFile *f, u8 **out, u32 *out_len);
+HDIFile *hdi_create(HDI *h, const char *dos_path);
+int hdi_write_file(HDI *h, HDIFile *f, u32 pos, const u8 *src, u32 len);
 void hdi_list(HDI *h);
 #endif

@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #define WAV_HEADER_BYTES 44
 #define WAV_PCM_FORMAT 1
@@ -44,8 +45,9 @@ int session_open(Session *s, const SessionConfig *cfg){
             session_close(s);
             return 0;
         }
-        if(cfg->disk_b && !pc98_mount_hdi_b(&s->m,cfg->disk_b)){
-            fprintf(stderr,"could not mount drive B image %s\n",cfg->disk_b);
+        for(unsigned i=0;i<cfg->disk_b_count;i++){
+            if(pc98_mount_hdi_b(&s->m,cfg->disk_b[i])) continue;
+            fprintf(stderr,"could not mount drive B image %s\n",cfg->disk_b[i]);
             session_close(s);
             return 0;
         }
@@ -210,7 +212,22 @@ static const KeyName KEYS[] = {
     {"KP2",0x4b,0}, {"P1DOWN",0x4b,0},
     {"KP6",0x48,0}, {"P1RIGHT",0x48,0},
     {"UP",0x3a,0}, {"DOWN",0x3d,0}, {"LEFT",0x3b,0}, {"RIGHT",0x3c,0},
+    {"ESC",0x00,0x1b}, {"TAB",0x0f,'\t'}, {"BS",0x0e,8}, {"SHIFT",0x70,0}, {"CTRL",0x74,0},
+    {"F1",0x62,0}, {"F2",0x63,0}, {"F3",0x64,0}, {"F4",0x65,0}, {"F5",0x66,0},
+    {"Y",0x15,0}, {"N",0x2f,0}, {"A",0x1d,0}, {"S",0x1e,0},
 };
+
+/* A named key through the keyboard controller: scan code queued, IRQ raised,
+   as a real key press or release would.  Returns 0 for an unknown name. */
+int session_key_event(Session *s, const char *name, enum PC98KeyState state){
+    if(!s || !s->opened || !name) return 0;
+    for(size_t i=0;i<sizeof(KEYS)/sizeof(KEYS[0]);i++){
+        if(strcasecmp(name,KEYS[i].name)) continue;
+        pc98_key_event(&s->m,KEYS[i].code,state);
+        return 1;
+    }
+    return 0;
+}
 
 void session_key(Session *s, const char *name){
     if(!s || !s->opened || !name) return;
@@ -260,5 +277,5 @@ enum DbgBits session_bits(const Session *s){
 /* Kept out of the header: only session_open's caller-facing extension
    checks need it, and the front ends share the same rule. */
 int session_path_is_disk(const char *path){
-    return path && (has_ext_ci(path,".hdi") || has_ext_ci(path,".fdi"));
+    return path && (has_ext_ci(path,".hdi") || has_ext_ci(path,".fdi") || has_ext_ci(path,".fdd"));
 }

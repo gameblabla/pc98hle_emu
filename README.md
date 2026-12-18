@@ -25,7 +25,12 @@ kept in `src/np2/LICENSE.txt`.
 ## Options
 
 - `--hdi <image>`: mount and boot a PC-98 hard disk image.
-- A positional `.HDI` or `.FDI` mounts the disk and boots its configured shell.
+- A positional `.HDI`, `.FDI` or Virtual98 `.FDD` mounts the disk and boots its
+  configured shell.
+- Further disk images (or `--disk-b`, repeatable) load drive B:'s changer.  A
+  file missing from the inserted disks brings in the B: image that has it, as
+  answering an "insert disk" prompt would.
+- Files the guest creates or writes live in RAM; images are never modified.
 - `98font.ttf` supplies the PC-98 CG-ROM glyphs by default.
 - `--gdc-clock 2.5|5`: uPD7220 dot clock reported through the port 31h DIP
   switch, defaulting to 2.5MHz.
@@ -48,6 +53,8 @@ Everything it produces leaves through a file or through its MCP server.
 Capture:
 
 - `--png <file>`, `--png-dir <dir>`, `--png-every <n>`: PNG stills.
+- `--keys F:KEY,...`: press KEY at frame F (released 4 frames later), e.g.
+  `--keys 300:RETURN,420:ESC`.
 - `--record <file.mkv>` (`--record-audio`): ZMBV video in a Matroska file,
   playable by ffmpeg/mpv/VLC.
 - `--wav <file>`: sound board output.

@@ -35,17 +35,19 @@ typedef struct {
     int asm_write;
     int mcp;
     unsigned progress;
+    const char *keys;          /* "FRAME:KEY,..." press schedule */
 } Options;
 
 static void usage(const char *argv0){
     fprintf(stderr,
-"usage: %s [options] <image.hdi|.fdi|program.exe> [second-image]\n"
+"usage: %s [options] <image.hdi|.fdi|.fdd|program.exe> [drive-B images...]\n"
 "\n"
 "machine:\n"
 "  --disk-b PATH        second floppy/hard disk image as drive B:\n"
 "  --cpu-mhz MHZ        CPU clock (default 16)\n"
 "  --gdc-clock 2.5|5    uPD7220 dot clock DIP switch (default 2.5)\n"
 "  --sf2 PATH           SoundFont for the MIDI device (default %s)\n"
+"  --keys F:KEY,...     press KEY at frame F (RETURN, SPACE, ESC, Z, UP, F1, ...)\n"
 "  --insn-budget N      instructions per video frame; overrides --cpu-mhz\n"
 "  --frames N           frames to run (default 0)\n"
 "\n"
@@ -142,8 +144,31 @@ static void run_trace(Session *s, unsigned insns){
 
 /* Frames are advanced one at a time so periodic PNG dumps and progress
    logging can interleave with the session's own capture sinks. */
+enum { KEY_HOLD_FRAMES = 4, KEY_NAME_MAX = 16 };
+
+/* Applies the --keys schedule for the frame about to run: a key goes down
+   at its frame and up KEY_HOLD_FRAMES later.  Example: "300:RETURN,420:Z". */
+static void apply_keys(Session *s, const char *keys, unsigned frame){
+    for(const char *p = keys; p && *p; ){
+        char *end = NULL;
+        unsigned at = (unsigned)strtoul(p,&end,0);
+        if(!end || *end != ':') return;
+        const char *name = end + 1;
+        size_t n = strcspn(name,",");
+        char key[KEY_NAME_MAX];
+        snprintf(key,sizeof(key),"%.*s",(int)n,name);
+
+        if(frame == at && !session_key_event(s,key,PC98_KEY_DOWN)) fprintf(stderr,"unknown key %s\n",key);
+        if(frame == at + KEY_HOLD_FRAMES) session_key_event(s,key,PC98_KEY_UP);
+
+        p = name + n;
+        if(*p == ',') p++;
+    }
+}
+
 static void run_frames(Session *s, const Options *o){
     for(unsigned i=0;i<o->frames && s->m.running;i++){
+        apply_keys(s,o->keys,s->frames);
         session_run(s,1);
 
         if(o->png_dir && (s->frames % o->png_every) == 0){
@@ -170,7 +195,7 @@ int main(int argc, char **argv){
     memset(&o,0,sizeof(o));
     o.png_every = 50;
 
-    const char *positional[2] = { NULL, NULL };
+    const char *positional[1 + PC98_DISK_B_MAX] = { NULL };
     unsigned positional_count = 0;
 
     for(int i=1;i<argc;i++){
@@ -178,7 +203,7 @@ int main(int argc, char **argv){
         int has_value = i+1 < argc;
 
         if(strcmp(a,"--help") == 0 || strcmp(a,"-h") == 0){ usage(argv[0]); return 0; }
-        else if(strcmp(a,"--disk-b") == 0 && has_value) cfg.disk_b = argv[++i];
+        else if(strcmp(a,"--disk-b") == 0 && has_value){ if(cfg.disk_b_count < PC98_DISK_B_MAX) cfg.disk_b[cfg.disk_b_count++] = argv[++i]; }
         else if(strcmp(a,"--sf2") == 0 && has_value) cfg.sf2 = argv[++i];
         else if(strcmp(a,"--cpu-mhz") == 0 && has_value) cfg.cpu_mhz = strtod(argv[++i],NULL);
         else if(strcmp(a,"--insn-budget") == 0 && has_value) cfg.insn_budget = (unsigned)strtoul(argv[++i],NULL,0);
@@ -218,19 +243,22 @@ int main(int argc, char **argv){
         else if(strcmp(a,"--cov-out") == 0 && has_value){ o.cov_out = argv[++i]; o.cov = 1; }
         else if(strcmp(a,"--progress") == 0 && has_value) o.progress = (unsigned)strtoul(argv[++i],NULL,0);
         else if(strcmp(a,"--mcp") == 0) o.mcp = 1;
-        else if(a[0] != '-' && positional_count < 2) positional[positional_count++] = a;
+        else if(strcmp(a,"--keys") == 0 && has_value) o.keys = argv[++i];
+        else if(a[0] != '-' && positional_count < 1 + PC98_DISK_B_MAX) positional[positional_count++] = a;
         else fprintf(stderr,"ignoring argument: %s\n",a);
     }
 
     if(!o.png_every) o.png_every = 1;
 
-    /* The first path is a disk image or a bare executable; a second one is
-       always drive B:. */
+    /* The first path is a disk image or a bare executable; later ones are
+       drive B:'s changer. */
     if(positional[0]){
         if(session_path_is_disk(positional[0])) cfg.disk_a = positional[0];
         else cfg.program = positional[0];
     }
-    if(positional[1] && !cfg.disk_b) cfg.disk_b = positional[1];
+    for(unsigned i=1;i<positional_count && cfg.disk_b_count<PC98_DISK_B_MAX;i++){
+        cfg.disk_b[cfg.disk_b_count++] = positional[i];
+    }
 
     Session s;
     if(!session_open(&s,&cfg)) return 1;

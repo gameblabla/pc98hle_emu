@@ -21,6 +21,37 @@ static HDI *hdi_owner(PC98 *m, const HDIFile *f){
     return &m->hdi;
 }
 
+static int disk_b_insert(PC98 *m, int idx){
+    if(m->hdib_mounted) hdi_unmount(&m->hdib);
+    m->hdib_mounted = hdi_mount(&m->hdib,m->hdib_paths[idx]);
+    m->hdib_cur = idx;
+    return m->hdib_mounted;
+}
+
+/* A file missing from every inserted disk: look through the other drive B
+   images and leave inserted the one that has it, as a user answering the
+   title's "insert disk" prompt would.  Open handles on B: must be closed
+   first; a guest that keeps one open across a swap would lose it. */
+static HDIFile *disk_b_seek(PC98 *m, const char *path){
+    if(m->hdib_count < 2) return NULL;
+    for(int i=0;i<16;i++){
+        if(m->dos_handles[i].used && hdi_owner(m,m->dos_handles[i].file)==&m->hdib) return NULL;
+    }
+
+    int start = m->hdib_cur;
+    for(int k=1;k<m->hdib_count;k++){
+        int idx = (start+k) % m->hdib_count;
+        if(!disk_b_insert(m,idx)) continue;
+        HDIFile *f = hdi_find(&m->hdib,path);
+        if(f){
+            fprintf(stderr,"drive B: inserted %s for %s\n",m->hdib_paths[idx],path);
+            return f;
+        }
+    }
+    disk_b_insert(m,start);
+    return NULL;
+}
+
 /* Resolve a DOS path across both drives: an explicit B: goes to the second
    image, anything else tries A: first and falls back to B:. */
 static HDIFile *hdi_find_any(PC98 *m, const char *path){
@@ -33,7 +64,7 @@ static HDIFile *hdi_find_any(PC98 *m, const char *path){
     }
     if(m->hdi_mounted && (f=hdi_find(&m->hdi,path))) return f;
     if(m->hdib_mounted && (f=hdi_find(&m->hdib,path))) return f;
-    return NULL;
+    return disk_b_seek(m,path);
 }
 
 enum {
@@ -159,9 +190,38 @@ static u16 pc98_dos_mem_largest_free(const PC98 *m){
     return best;
 }
 
+enum DosFit { DOS_FIT_FIRST = 0, DOS_FIT_BEST = 1, DOS_FIT_LAST = 2 };
+
+/* Last fit: the highest free block large enough, carved from its top end,
+   so a loader can park data above the programs it is about to EXEC. */
+static int pc98_dos_mem_alloc_last(PC98 *m, u32 need, u16 *seg_out){
+    for(unsigned i = m->dos_mem_block_count; i-- > 0; ){
+        if(m->dos_mem_blocks[i].used || m->dos_mem_blocks[i].paras < need) continue;
+        u16 old_paras = m->dos_mem_blocks[i].paras;
+        if(old_paras == need){
+            m->dos_mem_blocks[i].used = 1;
+            *seg_out = m->dos_mem_blocks[i].seg;
+            return 1;
+        }
+        u16 seg = (u16)(m->dos_mem_blocks[i].seg + old_paras - need);
+        if(!pc98_dos_mem_insert_block(m, i + 1, seg, (u16)need, 1)) return 0;
+        m->dos_mem_blocks[i].paras = (u16)(old_paras - need);
+        *seg_out = seg;
+        return 1;
+    }
+    return 0;
+}
+
 static int pc98_dos_mem_alloc(PC98 *m, u16 requested, u16 *seg_out, u16 *max_out){
     if(!requested) requested = 1;
     u32 need = (u32)requested + 1u; /* keep the old emulator's one-paragraph MCB-style gap */
+    if((m->dos_alloc_strategy & 3u) == DOS_FIT_LAST){
+        u16 seg = 0;
+        int ok = pc98_dos_mem_alloc_last(m, need, &seg);
+        if(ok && seg_out) *seg_out = seg;
+        if(max_out) *max_out = pc98_dos_mem_largest_free(m);
+        return ok;
+    }
     for(unsigned i = 0; i < m->dos_mem_block_count; i++){
         if(m->dos_mem_blocks[i].used || m->dos_mem_blocks[i].paras < need) continue;
         u16 seg = m->dos_mem_blocks[i].seg;
@@ -2146,6 +2206,16 @@ BOOL pc98_interrupt(CPUState *cpu, u8 vector){
             return TRUE;
         case 0x62: cpu->regs.ebx=(cpu->regs.ebx&0xffff0000u)|m->dos_psp; set_cf(cpu,0); return TRUE;
         case 0x3d: { char p[HDI_MAX_PATH]; dos_path_from_guest(m,p,sizeof(p),get_ds(cpu),get_dx(cpu)); HDIFile*f=hdi_find_any(m,p); int h=f?alloc_handle(m,f):-1; if(h<0){set_ax(cpu,2);set_cf(cpu,1);} else {set_ax(cpu,(u16)h);set_cf(cpu,0); fprintf(stderr,"DOS open %s -> %d\n",p,h);} return TRUE; }
+        case 0x3c: { /* create or truncate: DS:DX path, CX attributes */
+            char p[HDI_MAX_PATH]; dos_path_from_guest(m,p,sizeof(p),get_ds(cpu),get_dx(cpu));
+            int on_b=(p[0] && p[1]==':' && toupper((unsigned char)p[0])=='B' && m->hdib_mounted);
+            HDIFile *f=hdi_create(on_b?&m->hdib:&m->hdi,p);
+            int h=f?alloc_handle(m,f):-1;
+            if(getenv("PC98_TRACE_DOS_FILES")) fprintf(stderr,"DOS create %s -> %d\n",p,h);
+            if(h<0){ set_ax(cpu,f?4:3); set_cf(cpu,1); return TRUE; }
+            set_ax(cpu,(u16)h); set_cf(cpu,0);
+            return TRUE;
+        }
         case 0x3e: { int h=get_bx(cpu); if(h>=5&&h<16)m->dos_handles[h].used=0; set_cf(cpu,0); return TRUE; }
         case 0x3f: { int h=get_bx(cpu); u16 cnt=get_cx(cpu); u32 dst=phys(get_ds(cpu),get_dx(cpu)); if(h>=0&&h<16&&m->dos_handles[h].used){ HDIFile*f=m->dos_handles[h].file; u32 rem=f->size-m->dos_handles[h].pos; if(cnt>rem)cnt=(u16)rem; if(dst+cnt>PC98_MEM_SIZE) cnt=(u16)(PC98_MEM_SIZE-dst); int got=hdi_read_file(hdi_owner(m,f),f,m->dos_handles[h].pos,m->mem+dst,cnt); if(got<0){set_ax(cpu,5);set_cf(cpu,1);} else {m->dos_handles[h].pos+=(u32)got; set_ax(cpu,(u16)got); set_cf(cpu,0);} } else {set_ax(cpu,6);set_cf(cpu,1);} return TRUE; }
         case 0x40: {
@@ -2159,6 +2229,16 @@ BOOL pc98_interrupt(CPUState *cpu, u8 vector){
                 set_ax(cpu,count);
                 set_cf(cpu,0);
                 return TRUE;
+            }
+            if(handle>=5 && handle<16 && m->dos_handles[handle].used && src+count<=PC98_MEM_SIZE){
+                HDIFile *f=m->dos_handles[handle].file;
+                int put=hdi_write_file(hdi_owner(m,f),f,m->dos_handles[handle].pos,m->mem+src,count);
+                if(put>=0){
+                    m->dos_handles[handle].pos+=(u32)put;
+                    set_ax(cpu,(u16)put);
+                    set_cf(cpu,0);
+                    return TRUE;
+                }
             }
             set_ax(cpu,5);
             set_cf(cpu,1);
@@ -2248,6 +2328,20 @@ BOOL pc98_interrupt(CPUState *cpu, u8 vector){
             return TRUE;
         }
         case 0x4d: set_ax(cpu,0); set_cf(cpu,0); return TRUE;
+        case 0x43: { /* file attributes: AL=0 get into CX, AL=1 set from CX */
+            char p[HDI_MAX_PATH]; dos_path_from_guest(m,p,sizeof(p),get_ds(cpu),get_dx(cpu));
+            HDIFile *f=hdi_find_any(m,p);
+            if(getenv("PC98_TRACE_DOS_FILES")) fprintf(stderr,"DOS attr %s -> %s\n",p,f?"found":"missing");
+            if(!f){ set_ax(cpu,2); set_cf(cpu,1); return TRUE; }
+            if(al(cpu)==0) cpu->regs.ecx=(cpu->regs.ecx&0xffff0000u)|f->attr;
+            set_cf(cpu,0);
+            return TRUE;
+        }
+        case 0x58: { /* allocation strategy: AL=0 get, AL=1 set from BX */
+            if(al(cpu) == 0){ set_ax(cpu,m->dos_alloc_strategy); set_cf(cpu,0); return TRUE; }
+            if(al(cpu) == 1){ m->dos_alloc_strategy = (u8)get_bx(cpu); set_cf(cpu,0); return TRUE; }
+            set_ax(cpu,1); set_cf(cpu,1); return TRUE;
+        }
         case 0x31: { /* terminate and stay resident: DX = paragraphs to keep */
             u16 keep=get_dx(cpu);
             if(keep < 0x11u) keep = 0x11u;
@@ -2975,7 +3069,24 @@ static int pc98_mount_host_dir_for_program(PC98*m,const char*program_path){
 
 int pc98_mount_hdi(PC98*m,const char*path){ if(m->hdi_mounted) hdi_unmount(&m->hdi); if(!hdi_mount(&m->hdi,path)) return 0; m->hdi_mounted=1; m->hdi_from_host=0; m->sound_enabled=1; m->cwd[0]=0; hdi_list(&m->hdi); return 1; }
 
-int pc98_mount_hdi_b(PC98*m,const char*path){ if(m->hdib_mounted) hdi_unmount(&m->hdib); if(!hdi_mount(&m->hdib,path)) return 0; m->hdib_mounted=1; hdi_list(&m->hdib); return 1; }
+/* Each call adds an image to the drive B changer; the first stays inserted. */
+int pc98_mount_hdi_b(PC98*m,const char*path){
+    if(m->hdib_count>=PC98_DISK_B_MAX) return 0;
+    snprintf(m->hdib_paths[m->hdib_count],HDI_IMAGE_PATH,"%s",path);
+    int idx=m->hdib_count++;
+    if(idx>0) return 1;
+    if(!disk_b_insert(m,idx)){ m->hdib_count=0; return 0; }
+    hdi_list(&m->hdib);
+    return 1;
+}
+
+/* Manual eject/insert: the next image in the changer. */
+int pc98_swap_disk_b(PC98*m){
+    if(m->hdib_count<2) return 0;
+    if(!disk_b_insert(m,(m->hdib_cur+1)%m->hdib_count)) return 0;
+    fprintf(stderr,"drive B: inserted %s\n",m->hdib_paths[m->hdib_cur]);
+    return 1;
+}
 
 static int load_hdi_program_file(PC98*m,const char*name,HDIFile*f){
     u8 *buf=NULL; u32 len=0;
@@ -3056,9 +3167,19 @@ static u16 run_com_child(PC98 *m, const char *path, const char *tail){
     m->dos_child_exit=0;
     m->dos_child_exit_code=0;
     m->dos_child_resident_paras=0;
+    /* The child runs to completion inside one host step, but drivers still
+       pace themselves on the GDC's vertical retrace: keep the parent's clock
+       running and roll the frame over as the child's cycles pass. */
+    u64 saved_frame_start=m->gdc_frame_start_cycle;
+    u32 frame_span=m->gdc_frame_cycles ? m->gdc_frame_cycles : 20000u;
+    c->cycle_count=saved.cycle_count;
     unsigned steps=0;
-    while(!m->dos_child_exit && !c->halted && steps < 200000000u){ i386_step(c); steps++; }
+    while(!m->dos_child_exit && !c->halted && steps < 200000000u){
+        i386_step(c); steps++;
+        if(c->cycle_count - m->gdc_frame_start_cycle >= frame_span) m->gdc_frame_start_cycle += frame_span;
+    }
     m->dos_child_active=0;
+    m->gdc_frame_start_cycle=saved_frame_start;
 
     u16 keep=m->dos_child_resident_paras;
     u16 resident_end=(u16)(psp_seg+keep);

@@ -224,8 +224,13 @@ static int has_ext_ci(const char *p, const char *ext){
     return *dot==0 && *ext==0;
 }
 
+static int is_disk(const char *p){
+    return has_ext_ci(p,".hdi") || has_ext_ci(p,".fdi") || has_ext_ci(p,".fdd");
+}
+
 int main(int argc, char **argv){
-    const char *dump = NULL, *guest = NULL, *hdi = NULL, *hdi_b = NULL, *wav_path = NULL;
+    const char *dump = NULL, *guest = NULL, *hdi = NULL, *wav_path = NULL;
+    const char *hdi_b[PC98_DISK_B_MAX]; unsigned hdi_b_count = 0;
     const char *sf2_path = DEFAULT_SF2;
     unsigned frames = 0, max_frames = 0xffffffff;
     /* PC-98 machines boot the GDC at either dot clock; the DIP switch tells
@@ -237,7 +242,7 @@ int main(int argc, char **argv){
     for(int i=1;i<argc;i++){
         if(strcmp(argv[i],"--dump-bmp")==0 && i+1<argc) dump = argv[++i];
         else if(strcmp(argv[i],"--hdi")==0 && i+1<argc) hdi = argv[++i];
-        else if((strcmp(argv[i],"--hdi-b")==0 || strcmp(argv[i],"--disk-b")==0) && i+1<argc) hdi_b = argv[++i];
+        else if((strcmp(argv[i],"--hdi-b")==0 || strcmp(argv[i],"--disk-b")==0) && i+1<argc){ if(hdi_b_count<PC98_DISK_B_MAX) hdi_b[hdi_b_count++] = argv[++i]; }
         else if(strcmp(argv[i],"--frames")==0 && i+1<argc) max_frames = (unsigned)strtoul(argv[++i],0,0);
         else if(strcmp(argv[i],"--wav")==0 && i+1<argc) wav_path = argv[++i];
         else if(strcmp(argv[i],"--sf2")==0 && i+1<argc) sf2_path = argv[++i];
@@ -252,13 +257,12 @@ int main(int argc, char **argv){
             else { fprintf(stderr,"--gdc-clock expects 2.5 or 5\n"); return 1; }
         }
         else if(!guest) guest = argv[i];
-        /* A second disk image on the command line becomes drive B:, which is
+        /* Later disk images on the command line go into drive B:'s changer,
            where multi-disk titles look for their remaining data. */
-        else if(!hdi_b && (has_ext_ci(argv[i],".hdi") || has_ext_ci(argv[i],".fdi"))) hdi_b = argv[i];
+        else if(hdi_b_count<PC98_DISK_B_MAX && is_disk(argv[i])) hdi_b[hdi_b_count++] = argv[i];
         else fprintf(stderr,"ignoring extra argument: %s\n", argv[i]);
     }
-    if(!hdi && guest && (has_ext_ci(guest,".hdi") ||
-                         has_ext_ci(guest,".fdi"))){
+    if(!hdi && guest && is_disk(guest)){
         hdi = guest;
         guest = NULL;
     }
@@ -273,7 +277,9 @@ int main(int argc, char **argv){
     pc98_set_cpu_hz(&m, cpu_hz);
     if(hdi){
         if(!pc98_mount_hdi(&m,hdi)){ fprintf(stderr,"could not mount HDI %s\n",hdi); return 1; }
-        if(hdi_b && !pc98_mount_hdi_b(&m,hdi_b)){ fprintf(stderr,"could not mount drive B image %s\n",hdi_b); return 1; }
+        for(unsigned i=0;i<hdi_b_count;i++){
+            if(!pc98_mount_hdi_b(&m,hdi_b[i])){ fprintf(stderr,"could not mount drive B image %s\n",hdi_b[i]); return 1; }
+        }
         if(!pc98_boot_hdi(&m)){ fprintf(stderr,"could not boot disk executable\n"); return 1; }
     }
     else if(guest){ if(!pc98_load_program(&m,guest)){ fprintf(stderr,"could not load %s; using built-in demo\n",guest); pc98_load_builtin_text_demo(&m); } }

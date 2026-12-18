@@ -140,9 +140,73 @@ static int valid_bpb(const u8*s){
     return 1;
 }
 
+/* Virtual98 .FDD (VFD1.00): a table of 12-byte sector records at 0xDC,
+   each pointing at its data or carrying a fill byte, ends before the first
+   sector's data.  Lay the sectors out in CHS order in a temporary file so
+   the FAT code below reads it like any flat image.
+     record: +0 track, +1 head, +2 sector, +3 size (128<<n), +4 fill,
+             +8 data offset (0xFFFFFFFF: whole sector is the fill byte) */
+enum {
+    VFD_TABLE_OFF = 0xDC,
+    VFD_TABLE_END = 0xC3FC,
+    VFD_ENTRY_BYTES = 12,
+    VFD_MAX_TRACKS = 85,
+    VFD_MAX_HEADS = 2,
+    VFD_NO_DATA = 0xffffffffu
+};
+
+static FILE *vfd_flatten(FILE *src){
+    u8 sig[5];
+    if(fread(sig,1,5,src)!=5 || memcmp(sig,"VFD1.",5)!=0) return NULL;
+
+    u8 table[VFD_TABLE_END];
+    fseek(src,0,SEEK_SET);
+    size_t have=fread(table,1,sizeof(table),src);
+    u32 stop=VFD_TABLE_END;
+    u32 secsz=0, spt=0, tracks=0;
+
+    /* First pass: geometry from the data sectors (track 0 side 0 is often
+       128-byte FM; the rest of the disk decides). */
+    for(u32 o=VFD_TABLE_OFF; o+VFD_ENTRY_BYTES<=stop && o+VFD_ENTRY_BYTES<=have; o+=VFD_ENTRY_BYTES){
+        const u8 *e=table+o;
+        if(e[0]>=VFD_MAX_TRACKS || e[1]>=VFD_MAX_HEADS || e[2]==0) continue;
+        u32 doff=rd32(e+8);
+        if(doff!=VFD_NO_DATA && doff<stop) stop=doff;
+        u32 sz=128u<<(e[3]&7);
+        if(sz>secsz) secsz=sz;
+        if(e[2]>spt) spt=e[2];
+        if(e[0]+1u>tracks) tracks=e[0]+1u;
+    }
+    if(!secsz || !spt || !tracks) return NULL;
+
+    FILE *out=tmpfile();
+    if(!out) return NULL;
+    u8 *sec=(u8*)malloc(secsz);
+    if(!sec){ fclose(out); return NULL; }
+
+    /* Second pass: place each sector, padded to the disk's sector size. */
+    for(u32 o=VFD_TABLE_OFF; o+VFD_ENTRY_BYTES<=stop; o+=VFD_ENTRY_BYTES){
+        const u8 *e=table+o;
+        if(e[0]>=VFD_MAX_TRACKS || e[1]>=VFD_MAX_HEADS || e[2]==0 || e[2]>spt) continue;
+        u32 sz=128u<<(e[3]&7), doff=rd32(e+8);
+        memset(sec,0,secsz);
+        if(doff==VFD_NO_DATA) memset(sec,e[4],sz);
+        else { fseek(src,(long)doff,SEEK_SET); if(fread(sec,1,sz,src)!=sz) continue; }
+        u32 lba=((u32)e[0]*VFD_MAX_HEADS+e[1])*spt+(e[2]-1u);
+        fseek(out,(long)(lba*secsz),SEEK_SET);
+        fwrite(sec,1,secsz,out);
+    }
+    free(sec);
+    fflush(out);
+    return out;
+}
+
 int hdi_mount(HDI*h,const char*path){
     memset(h,0,sizeof(*h));
     h->fp=fopen(path,"rb"); if(!h->fp)return 0;
+    FILE *flat=vfd_flatten(h->fp);
+    if(flat){ fclose(h->fp); h->fp=flat; }
+    fseek(h->fp,0,SEEK_SET);
     snprintf(h->image_path,sizeof(h->image_path),"%s",path);
     fseek(h->fp,0,SEEK_END); h->image_size=(size_t)ftell(h->fp); fseek(h->fp,0,SEEK_SET);
 
@@ -181,11 +245,32 @@ void hdi_unmount(HDI*h){
     memset(h,0,sizeof(*h));
 }
 
+enum { DOS_BASE_MAX = 8, DOS_EXT_MAX = 3 };
+
+/* DOS parses every path component into an 8.3 FCB name and silently drops
+   what does not fit: "GAMEEXE.INI1" opens GAMEEXE.INI, "LONGFILENAME.TXT"
+   opens LONGFILE.TXT.  Trailing blanks go too. */
+static void dos_canon(char *out, size_t cap, const char *in){
+    size_t o=0;
+    while(*in && o+1<cap){
+        size_t base=0, ext=0; int dot=0;
+        for(; *in && *in!='\\' && *in!='/'; in++){
+            char c=*in;
+            if(c=='.' && !dot && base){ dot=1; if(o+1<cap) out[o++]='.'; continue; }
+            if(c==' ') continue;
+            if(dot ? ext++>=DOS_EXT_MAX : base++>=DOS_BASE_MAX) continue;
+            if(o+1<cap) out[o++]=c;
+        }
+        if(o && out[o-1]=='.') o--;
+        if(*in && o+1<cap){ out[o++]='\\'; in++; }
+    }
+    out[o]=0;
+}
+
 HDIFile*hdi_find(HDI*h,const char*dos_path){
     char tmp[HDI_MAX_PATH]; const char*p=dos_path;
     while(*p=='\\'||*p=='/'||(*p&&p[1]==':')){ if(p[1]==':')p+=2; else p++; }
-    snprintf(tmp,sizeof(tmp),"%s",p);
-    for(char*q=tmp;*q;q++)if(*q=='/')*q='\\';
+    dos_canon(tmp,sizeof(tmp),p);
     for(int i=0;i<h->count;i++) if(name_eq(h->files[i].path,tmp)) return &h->files[i];
     return NULL;
 }
@@ -193,4 +278,52 @@ HDIFile*hdi_find(HDI*h,const char*dos_path){
 void hdi_list(HDI*h){
     fprintf(stderr,"HDI FAT mounted: base=%u, %u-byte sectors, %u files, streaming image I/O\n",h->base,h->bps,h->count);
     for(int i=0;i<h->count&&i<32;i++)fprintf(stderr,"  %-40s %8u %s\n",h->files[i].path,h->files[i].size,(h->files[i].attr&0x10)?"<DIR>":"");
+}
+
+/* Writes never reach the image: a written file is copied into RAM the first
+   time and lives there until the disk is unmounted.  Enough for titles that
+   create their save files at startup. */
+static int ram_reserve(HDI*h,HDIFile*f,u32 need){
+    if(!f->data){
+        u32 cap=f->size>need?f->size:need;
+        u8*buf=(u8*)calloc(1,cap?cap:1);
+        if(!buf) return 0;
+        if(f->size && hdi_read_file(h,f,0,buf,f->size)!=(int)f->size){ free(buf); return 0; }
+        f->data=buf; f->cap=cap?cap:1;
+    }
+    if(need<=f->cap) return 1;
+    u32 cap=f->cap*2u>need?f->cap*2u:need;
+    u8*nb=(u8*)realloc(f->data,cap);
+    if(!nb) return 0;
+    memset(nb+f->cap,0,cap-f->cap);
+    f->data=nb; f->cap=cap;
+    return 1;
+}
+
+HDIFile*hdi_create(HDI*h,const char*dos_path){
+    HDIFile*f=hdi_find(h,dos_path);
+    if(f){
+        if(!ram_reserve(h,f,1)) return NULL;
+        f->size=0;
+        return f;
+    }
+    if(h->count>=HDI_MAX_FILES) return NULL;
+
+    const char*p=dos_path;
+    while(*p=='\\'||*p=='/'||(*p&&p[1]==':')){ if(p[1]==':')p+=2; else p++; }
+    f=&h->files[h->count++];
+    memset(f,0,sizeof(*f));
+    dos_canon(f->path,sizeof(f->path),p);
+    for(char*q=f->path;*q;q++) *q=(char)toupper((unsigned char)*q);
+    f->attr=0x20;
+    if(!ram_reserve(h,f,1)){ h->count--; return NULL; }
+    return f;
+}
+
+int hdi_write_file(HDI*h,HDIFile*f,u32 pos,const u8*src,u32 len){
+    if(!f) return -1;
+    if(!ram_reserve(h,f,pos+len)) return -1;
+    memcpy(f->data+pos,src,len);
+    if(pos+len>f->size) f->size=pos+len;
+    return (int)len;
 }

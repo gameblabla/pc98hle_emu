@@ -13,7 +13,8 @@
 
 typedef struct {
     const char *disk_a;
-    const char *disk_b;
+    const char *disk_b[PC98_DISK_B_MAX];   /* drive B changer, first inserted */
+    unsigned disk_b_count;
     const char *program;
     const char *sf2;
     double cpu_mhz;
@@ -55,6 +56,7 @@ void session_wav_stop(Session *s);
 
 /* Presses one named key (RETURN, Z, KP8, P1LEFT, ...) for the next frame. */
 void session_key(Session *s, const char *name);
+int  session_key_event(Session *s, const char *name, enum PC98KeyState state);
 
 int  session_dump_mem(const Session *s, const char *path, u32 addr, u32 len);
 int  session_dump_vram(const Session *s, const char *path);
