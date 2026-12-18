@@ -11,6 +11,16 @@ enum {
     GDC_PRAM_START = 12,
     GDC_PRAM_COUNT = 4,
     KAO_INT = 0x83,
+    PIT_TEST_FRAMES = 56,
+    PIT_TEST_FRAME_CYCLES = 285714,     /* 16 MHz / 56: one second in all */
+    PIT_COUNT_OFF = 0x133,
+    PIT_TICKS_MIN = 98,
+    PIT_TICKS_MAX = 102,
+    OPNA_ADDR_PORT = 0x188,
+    OPNA_DATA_PORT = 0x18A,
+    SSG_PORT_A = 0x0E,
+    FM_JUMPER_MASK = 0xC0,
+    FM_JUMPER_INT5 = 0xC0,
     DOS_INT = 0x21,
     DOS_GET_LISTS = 0x52,
     DOS_SET_PSP = 0x50,
@@ -628,7 +638,69 @@ static int test_hblank_pulses(void){
     return failed;
 }
 
+/* A guest that counts IRQ 0 ticks with the PIT at 100 Hz (pit.asm):
+   channel 0 mode 3, count 6000h of the 2.4576 MHz clock, idling in HLT. */
+static const u8 pit_program[] = {
+    0xfa, 0x31, 0xc0, 0x8e, 0xc0, 0x26, 0xc7, 0x06, 0x20, 0x00, 0x27, 0x01,
+    0x26, 0x8c, 0x0e, 0x22, 0x00, 0xb0, 0x36, 0xe6, 0x77, 0xb0, 0x00, 0xe6,
+    0x71, 0xb0, 0x60, 0xe6, 0x71, 0xe4, 0x02, 0x24, 0xfe, 0xe6, 0x02, 0xfb,
+    0xf4, 0xeb, 0xfd, 0x2e, 0xff, 0x06, 0x33, 0x01, 0x50, 0xb0, 0x20, 0xe6,
+    0x00, 0x58, 0xcf, 0x00, 0x00,
+};
+
+static int test_pit_irq(void){
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+    if(!pc98_load_program_bytes(m, "PIT.COM", pit_program, sizeof(pit_program))){
+        pc98_destroy(m);
+        free(m);
+        return 1;
+    }
+
+    for(unsigned f = 0; f < PIT_TEST_FRAMES; f++){
+        pc98_run_frame(m, PIT_TEST_FRAME_CYCLES);
+    }
+    u32 count_at = ((u32)m->load_seg << 4) + PIT_COUNT_OFF;
+    unsigned ticks = m->mem[count_at] | ((unsigned)m->mem[count_at + 1] << 8);
+
+    int failed = ticks < PIT_TICKS_MIN || ticks > PIT_TICKS_MAX;
+    if(failed){
+        fprintf(stderr, "PIT: %u IRQ 0 ticks in one second, expected 100\n", ticks);
+    }
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
+/* The 86 board reports its interrupt jumper in SSG port A, bits 6-7.
+   It must name INT5, the line the board's IRQ is raised on. */
+static int test_fm_int_jumper(void){
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+    pc98_port_write(OPNA_ADDR_PORT, SSG_PORT_A, 1);
+    u8 v = (u8)pc98_port_read(OPNA_DATA_PORT, 1);
+    int failed = (v & FM_JUMPER_MASK) != FM_JUMPER_INT5;
+    if(failed){
+        fprintf(stderr, "FM board reports interrupt jumper %02X\n", v & FM_JUMPER_MASK);
+    }
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
 int main(void){
+    if(test_pit_irq()){
+        return 1;
+    }
+    if(test_fm_int_jumper()){
+        return 1;
+    }
     if(test_hblank_pulses()){
         return 1;
     }

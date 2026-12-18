@@ -168,6 +168,13 @@ u8 pc98_opna_read(PC98Opna *o, unsigned part, int is_data, u64 cycle){
     if((part & 1u) && o->addr[1] == 0x08u){
         return adpcm_readsample(&o->adpcm);
     }
+    if(!(part & 1u) && o->addr[0] == 0x0Eu){
+        /* SSG port A: the joystick lines (idle high) and, in bits 6-7, the
+           board's interrupt jumper: 00 INT0, 01 INT41, 10 INT6, 11 INT5.
+           Drivers (NAX/MUAP98 among them) hook the vector this names, so it
+           must name INT5, the IRQ 12 that pc98_try_deliver_fm_irq raises. */
+        return 0xFFu;
+    }
     return o->reg[part & 1u][o->addr[part & 1u]];
 }
 

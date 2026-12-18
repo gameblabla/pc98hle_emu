@@ -192,6 +192,29 @@ static u16 pc98_dos_mem_largest_free(const PC98 *m){
 
 enum DosFit { DOS_FIT_FIRST = 0, DOS_FIT_BEST = 1, DOS_FIT_LAST = 2 };
 
+/* 8253 interval timer, channel 0 on IRQ 0. */
+enum {
+    PIT_CH0_PORT = 0x71,
+    PIT_CTRL_PORT = 0x77,
+    PIT_SELECT_MASK = 0xC0,
+    PIT_SELECT_CH0 = 0x00,
+    PIT_ACCESS_SHIFT = 4,
+    PIT_ACCESS_LATCH = 0,
+    PIT_ACCESS_LSB = 1,
+    PIT_ACCESS_MSB = 2,
+    PIT_MODE_SHIFT = 1,
+    PIT_MODE_ONESHOT = 0,
+    PIT_COUNT_WRAP = 0x10000,
+    PIT_MAX_LAG = 8,
+    PIT_IRQ_VECTOR = 0x08,
+    HALT_IDLE_CYCLES = 64,
+    PIC_IRQ0_BIT = 0x01,
+    BIOS_FLAG_501 = 0x0501,
+    BIOS_8MHZ_FAMILY = 0x80,
+};
+#define PIT_HZ_5MHZ 2457600.0
+#define PIT_HZ_8MHZ 1996800.0
+
 /* Last fit: the highest free block large enough, carved from its top end,
    so a loader can park data above the programs it is about to EXEC. */
 static int pc98_dos_mem_alloc_last(PC98 *m, u32 need, u16 *seg_out){
@@ -2591,6 +2614,55 @@ static void pc98_latch_gdc_display_now(PC98 *m){
     memcpy(m->display_palette, m->palette, sizeof(m->display_palette));
 }
 
+/* The 8253 counts at 2.4576 MHz on the 5/10 MHz machines and 1.9968 MHz
+   on the 8 MHz ones; BIOS flag 0:0501h bit 7 says which. */
+static double pc98_pit_hz(const PC98 *m){
+    if(m->mem[BIOS_FLAG_501] & BIOS_8MHZ_FAMILY){
+        return PIT_HZ_8MHZ;
+    }
+    return PIT_HZ_5MHZ;
+}
+
+static void pc98_pit_control(PC98 *m, u8 v){
+    if((v & PIT_SELECT_MASK) != PIT_SELECT_CH0){
+        return;
+    }
+    u8 access = (u8)((v >> PIT_ACCESS_SHIFT) & 3u);
+    if(access == PIT_ACCESS_LATCH){
+        return;
+    }
+    m->pit0_access = access;
+    m->pit0_mode = (u8)((v >> PIT_MODE_SHIFT) & 7u);
+    m->pit0_msb_next = 0;
+    m->pit0_period = 0;
+}
+
+static void pc98_pit0_load(PC98 *m, unsigned count){
+    if(count == 0){
+        count = PIT_COUNT_WRAP;
+    }
+    m->pit0_period = (u64)((double)count * m->cpu_hz / pc98_pit_hz(m));
+    if(m->pit0_period == 0){
+        m->pit0_period = 1;
+    }
+    m->pit0_next = m->cpu.cycle_count + m->pit0_period;
+}
+
+static void pc98_pit0_write(PC98 *m, u8 v){
+    switch(m->pit0_access){
+    case PIT_ACCESS_LSB: pc98_pit0_load(m, v); return;
+    case PIT_ACCESS_MSB: pc98_pit0_load(m, (unsigned)v << 8); return;
+    default: break;
+    }
+    if(!m->pit0_msb_next){
+        m->pit0_lsb = v;
+        m->pit0_msb_next = 1;
+        return;
+    }
+    m->pit0_msb_next = 0;
+    pc98_pit0_load(m, m->pit0_lsb | ((unsigned)v << 8));
+}
+
 void pc98_port_write(u16 port, u32 value, u32 size){
     PC98 *m=g_machine; (void)size; if(!m) return; u8 v=(u8)value;
     if(getenv("PC98_TRACE_PORTS")) fprintf(stderr,"OUT %04X %02X cs:ip=%04X:%04X\n", port, v, m->cpu.regs.cs, (unsigned)(m->cpu.regs.eip&0xffff));
@@ -2610,6 +2682,8 @@ void pc98_port_write(u16 port, u32 value, u32 size){
     case MPU_STATUS_C0: case MPU_STATUS_E0: pc98_midi_cmd(m->midi, v); return;
     case 0x00: pc98_pic_command(m,0,v); return;
     case 0x02: m->pic_imr[0]=v; return;
+    case PIT_CTRL_PORT: pc98_pit_control(m, v); return;
+    case PIT_CH0_PORT: pc98_pit0_write(m, v); return;
     case 0x08: pc98_pic_command(m,1,v); return;
     case 0x0A: m->pic_imr[1]=v; return;
     case 0x7C:
@@ -2852,6 +2926,39 @@ static int pc98_try_deliver_mouse_irq(PC98 *m){
    interrupt once per overflow (fmtimer.c's pic_setirq) and the request stands
    until the PIC takes it, so acknowledge it here rather than re-deriving it
    from the status flags. */
+/* IRQ 0 from PIT channel 0.  Modes 2 and 3 repeat; mode 0 fires once.
+   A guest that falls far behind skips the lost ticks instead of taking
+   them in a burst. */
+static int pc98_try_deliver_pit_irq(PC98 *m){
+    if(!m->pit0_period){
+        return 0;
+    }
+    if(m->cpu.cycle_count < m->pit0_next){
+        return 0;
+    }
+    m->pic_irr[0] |= PIC_IRQ0_BIT;
+    if(m->pic_isr[0] & PIC_IRQ0_BIT){
+        return 0;
+    }
+    if(m->pic_imr[0] & PIC_IRQ0_BIT){
+        return 0;
+    }
+    if(!pc98_raise_irq_vector(m, PIT_IRQ_VECTOR)){
+        return 0;
+    }
+    m->pic_irr[0] &= (u8)~PIC_IRQ0_BIT;
+    m->pic_isr[0] |= PIC_IRQ0_BIT;
+    if(m->pit0_mode == PIT_MODE_ONESHOT){
+        m->pit0_period = 0;
+        return 1;
+    }
+    m->pit0_next += m->pit0_period;
+    if(m->cpu.cycle_count >= m->pit0_next + m->pit0_period * PIT_MAX_LAG){
+        m->pit0_next = m->cpu.cycle_count + m->pit0_period;
+    }
+    return 1;
+}
+
 static int pc98_try_deliver_fm_irq(PC98 *m){
     if(!m->sound_enabled) return 0;
     if(!pc98_opna_run_timers(&m->opna, m->cpu.cycle_count)) return 0;
@@ -2889,8 +2996,18 @@ void pc98_set_exec_hook(PC98ExecHook hook){ g_exec_hook = hook; }
 static void pc98_run_cpu_until(PC98 *m, u64 target_cycle, unsigned safety){
     int use_native = pc98_native_enabled() && native_x86_available();
     for(unsigned i=0;
-        i<safety && m->running && !m->cpu.halted && m->cpu.cycle_count < target_cycle;
+        i<safety && m->running && m->cpu.cycle_count < target_cycle;
         i++){
+        if(m->cpu.halted){
+            /* HLT idles until an interrupt: let time pass so a timer can
+               come due and wake the CPU. */
+            m->cpu.cycle_count += HALT_IDLE_CYCLES;
+            pc98_try_deliver_pit_irq(m);
+            pc98_try_deliver_fm_irq(m);
+            if(m->cpu.halted){
+                continue;
+            }
+        }
         if(g_exec_hook) g_exec_hook(&m->cpu);
         if(use_native){
             /* The PEGC control latches are MMIO for the interpreter but plain
@@ -2911,6 +3028,7 @@ static void pc98_run_cpu_until(PC98 *m, u64 target_cycle, unsigned safety){
         } else {
             i386_step(&m->cpu);
         }
+        pc98_try_deliver_pit_irq(m);
         pc98_try_deliver_crtv_irq(m);
         pc98_try_deliver_fm_irq(m);
         pc98_try_deliver_key_irq(m);

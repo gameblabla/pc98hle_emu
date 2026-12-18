@@ -236,6 +236,15 @@ typedef struct {
     u8 pic_irr[2];
     u8 pic_isr[2];
     u8 pic_imr[2];
+
+    /* 8253 channel 0, the interval timer on IRQ 0.  Music drivers (NAX)
+       pace themselves on it.  period is in CPU cycles, 0 when stopped. */
+    u8 pit0_mode;
+    u8 pit0_access;
+    u8 pit0_msb_next;
+    u8 pit0_lsb;
+    u64 pit0_period;
+    u64 pit0_next;
     u8 pic_ocw3[2];
     u8 pic_priority[2];
 
