@@ -14,6 +14,8 @@
 #define DEFAULT_DISASM_COUNT 16u
 #define PNG_PATH_MAX 512
 
+enum { WATCH_MAX = 32, WATCH_STACK_WORDS = 8, WATCH_BYTES = 16 };
+
 typedef struct {
     unsigned frames;
     const char *png;
@@ -36,7 +38,11 @@ typedef struct {
     int mcp;
     unsigned progress;
     const char *keys;          /* "FRAME:KEY,..." press schedule */
+    const char *watch;         /* "ADDR,..." execution addresses to log */
 } Options;
+
+static u32 g_watch[WATCH_MAX];
+static unsigned g_watch_count;
 
 static void usage(const char *argv0){
     fprintf(stderr,
@@ -72,6 +78,8 @@ static void usage(const char *argv0){
 "  --cov                record executed-byte coverage\n"
 "  --cov-out OUT.bin    write the coverage bitmap\n"
 "  --progress N         log CPU state every N frames\n"
+"  --watch ADDR,...     log registers, stack and ES:BX bytes whenever\n"
+"                       execution reaches ADDR (linear, or SEG:OFF)\n"
 "  --mcp                serve the MCP tool protocol on stdin/stdout\n",
         argv0, DEFAULT_SF2);
 }
@@ -88,6 +96,45 @@ static int parse_u32(const char *s, u32 *out){
 static void cov_hook(CPUState *cpu){
     DbgInsn insn;
     dbg_cov_mark(cpu->regs.eip,dbg_disasm(cpu->memory,cpu->memory_size,cpu->regs.eip,DBG_BITS_16,&insn));
+}
+
+static void watch_hook(CPUState *cpu){
+    unsigned i;
+    for(i=0;i<g_watch_count && g_watch[i] != cpu->regs.eip;i++) {}
+    if(i == g_watch_count) return;
+    const CPURegisters *r = &cpu->regs;
+    fprintf(stderr,"watch %04X:%04X ax=%04X bx=%04X cx=%04X dx=%04X si=%04X di=%04X bp=%04X ds=%04X es=%04X |",
+            r->cs,(unsigned)(r->eip - ((u32)r->cs << 4)) & 0xFFFFu,(unsigned)r->eax & 0xFFFFu,(unsigned)r->ebx & 0xFFFFu,
+            (unsigned)r->ecx & 0xFFFFu,(unsigned)r->edx & 0xFFFFu,(unsigned)r->esi & 0xFFFFu,(unsigned)r->edi & 0xFFFFu,
+            (unsigned)r->ebp & 0xFFFFu,r->ds,r->es);
+    for(i=0;i<WATCH_STACK_WORDS;i++){
+        u32 a = ((u32)r->ss << 4) + ((r->esp + 2*i) & 0xFFFFu);
+        fprintf(stderr," %04X",a + 1 < cpu->memory_size ? cpu->memory[a] | cpu->memory[a+1] << 8 : 0u);
+    }
+    fprintf(stderr," | es:bx");
+    for(i=0;i<WATCH_BYTES;i++){
+        u32 a = ((u32)r->es << 4) + ((r->ebx + i) & 0xFFFFu);
+        fprintf(stderr," %02X",a < cpu->memory_size ? cpu->memory[a] : 0u);
+    }
+    fputc('\n',stderr);
+}
+
+/* ADDR is linear, or SEG:OFF in hex. */
+static int parse_watch(const char *list){
+    char buf[256];
+    snprintf(buf,sizeof(buf),"%s",list);
+    for(char *t = strtok(buf,","); t; t = strtok(NULL,",")){
+        char *colon = strchr(t,':');
+        u32 a;
+        if(colon){
+            *colon = 0;
+            a = (u32)(strtoul(t,NULL,16) << 4) + (u32)strtoul(colon+1,NULL,16);
+        }
+        else if(!parse_u32(t,&a)) return 0;
+        if(g_watch_count == WATCH_MAX) return 0;
+        g_watch[g_watch_count++] = a;
+    }
+    return 1;
 }
 
 static void run_disasm(Session *s, const char *spec){
@@ -244,6 +291,7 @@ int main(int argc, char **argv){
         else if(strcmp(a,"--progress") == 0 && has_value) o.progress = (unsigned)strtoul(argv[++i],NULL,0);
         else if(strcmp(a,"--mcp") == 0) o.mcp = 1;
         else if(strcmp(a,"--keys") == 0 && has_value) o.keys = argv[++i];
+        else if(strcmp(a,"--watch") == 0 && has_value) o.watch = argv[++i];
         else if(a[0] != '-' && positional_count < 1 + PC98_DISK_B_MAX) positional[positional_count++] = a;
         else fprintf(stderr,"ignoring argument: %s\n",a);
     }
@@ -266,6 +314,10 @@ int main(int argc, char **argv){
     if(o.cov){
         if(!dbg_cov_enable(PC98_MEM_SIZE)){ fprintf(stderr,"could not allocate coverage map\n"); session_close(&s); return 1; }
         pc98_set_exec_hook(cov_hook);
+    }
+    else if(o.watch){
+        if(!parse_watch(o.watch)){ fprintf(stderr,"--watch expects ADDR or SEG:OFF, up to %d\n",WATCH_MAX); session_close(&s); return 1; }
+        pc98_set_exec_hook(watch_hook);
     }
     if(o.wav && !session_wav_start(&s,o.wav)) fprintf(stderr,"could not open %s\n",o.wav);
     if(o.record && !session_record_start(&s,o.record,o.record_audio)){
