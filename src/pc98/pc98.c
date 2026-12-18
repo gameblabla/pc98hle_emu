@@ -2520,6 +2520,8 @@ u32 pc98_port_read(u16 port, u32 size){
     case 0xAC: return m->palette[m->pal_index & 15][0]; /* red */
     case 0xAE: return m->palette[m->pal_index & 15][2]; /* blue */
     case 0x60: case 0x62: case 0xA0: case 0xA2: {
+        enum { GDC_LINE_DOTS = 848, GDC_ACTIVE_DOTS = 640 };
+
         /* Match DOSBox-X's PC-98 GDC status timing more closely: bit 5 is
            asserted only during the vertical retrace interval, not for a broad
            end-of-frame tail.  The default PC-98 timing from DOSBox-X is
@@ -2540,6 +2542,11 @@ u32 pc98_port_read(u16 port, u32 size){
            status bit 5 covers the full vertical blanking interval, not only
            the narrow sync pulse. */
         if(raster >= active) status |= 0x20;
+
+        /* Bit 6 is HBLANK, the tail of every raster (24kHz: 640 of 848
+           dots active).  Turbo C's delay() counts these pulses. */
+        u64 dot = ((rel * total) % span) * GDC_LINE_DOTS / span;
+        if(dot >= GDC_ACTIVE_DOTS) status |= 0x40;
         return status;
     }
     case 0x7C: return m->grcg_mode;

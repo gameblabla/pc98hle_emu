@@ -71,6 +71,9 @@ enum {
     EXTMEM_SRC = 0x1200,
     EXTMEM_DST = 0x110000,
     TEST_NEW_PSP = 0x3000,
+    GDC_STATUS_PORT = 0x60,
+    GDC_HBLANK = 0x40,
+    DISPLAY_LINES = 400,
 };
 
 static int add_disk_file(HDI *h, const char *path, const u8 *data,
@@ -591,7 +594,45 @@ static int test_pram_upper_half(void){
     return failed;
 }
 
+/* Turbo C's PC-98 delay() counts lines by polling the master GDC's HBLANK
+   flag: it must pulse once per raster. */
+static int test_hblank_pulses(void){
+    PC98 *m = malloc(sizeof(*m));
+    if(!m){
+        return 1;
+    }
+    if(!pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    u64 start = m->gdc_frame_start_cycle;
+    u32 span = m->gdc_frame_cycles;
+    unsigned pulses = 0;
+    u8 last = GDC_HBLANK;
+    for(u32 c = 0; c < span; c++){
+        m->cpu.cycle_count = start + c;
+        u8 now = (u8)pc98_port_read(GDC_STATUS_PORT, 1) & GDC_HBLANK;
+        if(now && !last){
+            pulses++;
+        }
+        last = now;
+    }
+
+    int failed = pulses < DISPLAY_LINES;
+    if(failed){
+        fprintf(stderr, "HBLANK: %u pulses in a frame of %u cycles\n", pulses, span);
+    }
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
 int main(void){
+    if(test_hblank_pulses()){
+        return 1;
+    }
+
     if(test_fdi_boot_shell()){
         return 1;
     }
