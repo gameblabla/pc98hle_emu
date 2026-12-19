@@ -124,6 +124,33 @@ static void test_fm_bank1_keyon(void){
     }
 }
 
+/* SSG tone A at period 284 is fM / (64 * 284) = 439.4 Hz on the -86's
+   7.9872 MHz clock; at 44.1 kHz the tone counter must not lose the
+   fraction of fM / 32 per sample (5.66 steps, not 5). */
+static void test_ssg_pitch(void){
+    PC98Opna o;
+    pc98_opna_reset(&o);
+    pc98_opna_set_clocks(&o, 16000000.0, 44100);
+    write_reg(&o, 0, 0x00, 284 & 0xFF, 0);
+    write_reg(&o, 0, 0x01, 284 >> 8, 0);
+    write_reg(&o, 0, 0x07, 0x3E, 0);          /* tone A only */
+    write_reg(&o, 0, 0x08, 0x0F, 0);
+
+    enum { FRAMES = 44100 };
+    s32 *buf = (s32*)calloc(FRAMES * 2, sizeof(s32));
+    pc98_opna_mix(&o, buf, FRAMES);
+    int rises = 0;
+    for(unsigned i = 1; i < FRAMES; i++){
+        if(buf[i * 2] > 0 && buf[(i - 1) * 2] <= 0){
+            rises++;
+        }
+    }
+    free(buf);
+    char what[64];
+    snprintf(what, sizeof what, "SSG period 284 plays %d Hz, not 439", rises);
+    check(abs(rises - 439) <= 2, what);
+}
+
 static void setup_latch_tone(PC98Opna *o){
     pc98_opna_reset(o);
     pc98_opna_set_clocks(o, 16000000.0, 44100);
@@ -228,6 +255,7 @@ int main(void){
     test_timers();
     test_fm_tone();
     test_fm_bank1_keyon();
+    test_ssg_pitch();
     test_fnum_latch();
     test_adpcm();
     test_rhythm();

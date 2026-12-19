@@ -222,14 +222,16 @@ static s32 opna_ssg_sample(PC98Opna *o, u32 heard){
         0, 40, 60, 86, 124, 186, 264, 440, 518, 840, 1196, 1526, 2016, 2602, 3300, 4096
     };
     s32 mix = 0;
-    /* The SSG clock is fM/32; step the tone counters at that rate. */
-    unsigned steps = (unsigned)((PC98_OPNA_CLOCK / 32.0) / (double)(o->sample_rate ? o->sample_rate : 44100u));
-    if(!steps) steps = 1;
+    /* The SSG clock is fM/32 (249600 Hz): a sample adds that many ticks,
+       a half wave lasts period * rate, so no fraction of a tick is lost
+       (5.66 ticks a sample at 44.1 kHz, not 5). */
+    const u32 ticks = (u32)(PC98_OPNA_CLOCK / 32.0);
+    const u32 rate = o->sample_rate ? o->sample_rate : 44100u;
     for(unsigned i=0;i<PC98_OPNA_SSG_CH;i++){
         PC98OpnaSsg *s=&o->ssg[i];
-        u16 period = s->period ? s->period : 1u;
-        s->counter += steps;
-        while(s->counter >= period){ s->counter -= period; s->level ^= 1u; }
+        u32 half = (u32)(s->period ? s->period : 1u) * rate;
+        s->counter += ticks;
+        while(s->counter >= half){ s->counter -= half; s->level ^= 1u; }
         int tone_off = (o->ssg_mixer >> i) & 1u;
         int noise_off = (o->ssg_mixer >> (i+3)) & 1u;
         int level = (tone_off ? 1 : s->level) & (noise_off ? 1 : o->ssg_noise_level);
@@ -239,8 +241,8 @@ static s32 opna_ssg_sample(PC98Opna *o, u32 heard){
         if(level) mix += ssg_vol[s->volume & 0x0Fu];
         else mix -= ssg_vol[s->volume & 0x0Fu];
     }
-    u16 np = o->ssg_noise_period ? (u16)(o->ssg_noise_period * 2u) : 2u;
-    o->ssg_noise_counter += steps;
+    u32 np = (o->ssg_noise_period ? o->ssg_noise_period * 2u : 2u) * rate;
+    o->ssg_noise_counter += ticks;
     while(o->ssg_noise_counter >= np){
         o->ssg_noise_counter -= np;
         u32 bit = ((o->ssg_noise_shift >> 0) ^ (o->ssg_noise_shift >> 3)) & 1u;
