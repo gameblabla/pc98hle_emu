@@ -70,6 +70,13 @@ static HDIFile *hdi_find_any(PC98 *m, const char *path){
 enum {
     PC98_INT_STUB_SEG = 0xF000,
     PC98_INT_STUB_OFF = 0x0100,
+    /* Each vector's BIOS entry: F000:0400 + 4n holds "INT n; IRET".  A
+       handler that chains to the vector it replaced (pushf; call far
+       old) runs the HLE service through it instead of a bare IRET. */
+    PC98_INT_ENTRY_OFF = 0x0400,                         /* past the DOS info block at 0200 */
+    PC98_INT_ENTRY_SIZE = 4,
+    PC98_IRQ_VECTOR_FIRST = 0x08,
+    PC98_IRQ_VECTOR_LAST = 0x17,
     PC98_DOS_INFO_SEG = 0xF000,
     PC98_DOS_INFO_OFF = 0x0200,
     PC98_DOS_DBCS_OFF = 0x0220,
@@ -1239,12 +1246,38 @@ void pc98_mmio_write(u32 addr, u32 value, u32 size){
     m->show_graphics = 1;
 }
 
+static u16 int_entry_off(unsigned vector){
+    return (u16)(PC98_INT_ENTRY_OFF + vector * PC98_INT_ENTRY_SIZE);
+}
+
+/* The vector whose BIOS entry holds the INT just run, or -1. */
+static int int_entry_vector(const CPUState *cpu){
+    u32 base = ((u32)PC98_INT_STUB_SEG << 4) + PC98_INT_ENTRY_OFF;
+    u32 at = cpu->regs.eip - 2u;                    /* the INT n of the entry */
+    if(at < base || at >= base + 256u * PC98_INT_ENTRY_SIZE) return -1;
+    if((at - base) % PC98_INT_ENTRY_SIZE) return -1;
+    return (int)((at - base) / PC98_INT_ENTRY_SIZE);
+}
+
+/* The ROM code the default vectors point at: the shared IRET and each
+   vector's "INT n; IRET" entry. */
+static void install_bios_entries(PC98 *m){
+    for(unsigned i=0;i<256;i++){
+        u32 entry = ((u32)PC98_INT_STUB_SEG << 4) + int_entry_off(i);
+        m->mem[entry] = 0xCD; m->mem[entry + 1] = (u8)i; m->mem[entry + 2] = 0xCF; m->mem[entry + 3] = 0x90;
+    }
+    m->mem[((u32)PC98_INT_STUB_SEG << 4) + PC98_INT_STUB_OFF] = 0xCF;
+}
+
 static void install_default_interrupt_stubs(PC98*m){
+    install_bios_entries(m);
     for(int i=0;i<256;i++){
-        if(!m->int_vec_seg[i] && !m->int_vec_off[i]){ m->int_vec_seg[i]=0xF000; m->int_vec_off[i]=0x0100; }
+        if((!m->int_vec_seg[i] && !m->int_vec_off[i]) ||
+           (m->int_vec_seg[i] == PC98_INT_STUB_SEG && m->int_vec_off[i] == PC98_INT_STUB_OFF)){
+            m->int_vec_seg[i]=PC98_INT_STUB_SEG; m->int_vec_off[i]=int_entry_off((unsigned)i);
+        }
         u32 ivt=(u32)i*4u; m->mem[ivt]=m->int_vec_off[i]&255; m->mem[ivt+1]=m->int_vec_off[i]>>8; m->mem[ivt+2]=m->int_vec_seg[i]&255; m->mem[ivt+3]=m->int_vec_seg[i]>>8;
     }
-    m->mem[0xF0100] = 0xCF;
 }
 
 static void retire_program_vectors(PC98 *m, u16 resident_top){
@@ -1259,9 +1292,9 @@ static void retire_program_vectors(PC98 *m, u16 resident_top){
         }
 
         m->int_vec_seg[vector] = PC98_INT_STUB_SEG;
-        m->int_vec_off[vector] = PC98_INT_STUB_OFF;
-        m->mem[ivt] = PC98_INT_STUB_OFF & 0xffu;
-        m->mem[ivt + 1] = PC98_INT_STUB_OFF >> 8;
+        m->int_vec_off[vector] = int_entry_off(vector);
+        m->mem[ivt] = int_entry_off(vector) & 0xffu;
+        m->mem[ivt + 1] = int_entry_off(vector) >> 8;
         m->mem[ivt + 2] = PC98_INT_STUB_SEG & 0xffu;
         m->mem[ivt + 3] = PC98_INT_STUB_SEG >> 8;
     }
@@ -2105,13 +2138,63 @@ static u16 bios_key_word(const PC98 *m){
     return (u16)(scan << 8 | ch);
 }
 
+/* INT 18h AH=14h: glyph of DX into BX:CX.  DH = 0: 8x8 ANK, DH = 80h:
+   8x16 ANK (character DL); otherwise DH, DL are the JIS bytes of a 16x16
+   kanji (rows 29h..2Bh are 8x16).  The buffer starts with a size word
+   (low byte: 8-row units, high byte: bytes per row), then the rows, left
+   byte first. */
+static void bios_font_read(PC98 *m, u16 seg, u16 off, u16 dx){
+    enum { ROWS = 16 };
+    u8 j1 = (u8)(dx >> 8), j2 = (u8)dx;
+    u32 a = phys(seg, off);
+
+    if(j1 == 0x00 || j1 == 0x80){
+        int rows = j1 ? ROWS : 8;
+        m->mem[a] = (u8)(rows / 8); m->mem[a + 1] = 1;
+        for(int y=0;y<rows;y++){
+            m->mem[a + 2 + y] = pc98_cgrom_read_byte(j2, (u8)(j1 ? y : y * 2), 0);
+        }
+        return;
+    }
+
+    u16 code = (u16)((u16)j2 << 8 | (u8)(j1 - 0x20));
+    int wide = !(j1 >= 0x29 && j1 <= 0x2b);
+    m->mem[a] = ROWS / 8; m->mem[a + 1] = (u8)(wide ? 2 : 1);
+    for(int y=0;y<ROWS;y++){
+        if(!wide){
+            m->mem[a + 2 + y] = pc98_cgrom_read_byte(code, (u8)y, 0);
+            continue;
+        }
+        m->mem[a + 2 + y * 2] = pc98_cgrom_read_byte(code, (u8)y, 0);
+        m->mem[a + 3 + y * 2] = pc98_cgrom_read_byte(code, (u8)y, 1);
+    }
+}
+
+static BOOL pc98_bios_service(PC98 *m, CPUState *cpu, u8 vector);
+
 BOOL pc98_interrupt(CPUState *cpu, u8 vector){
     PC98 *m=g_machine; if(!m) return FALSE;
     if(m->djgpp_mode) return djgpp_pm_interrupt(m, cpu, vector);
     if(getenv("PC98_TRACE_INTS")) fprintf(stderr,"INT %02X AX=%04X BX=%04X CX=%04X DX=%04X DS=%04X ES=%04X CS:IP=%04X:%04X\n", vector, (unsigned)(cpu->regs.eax&0xffff), (unsigned)(cpu->regs.ebx&0xffff), (unsigned)(cpu->regs.ecx&0xffff), (unsigned)(cpu->regs.edx&0xffff), cpu->regs.ds, cpu->regs.es, cpu->regs.cs, (unsigned)(cpu->regs.eip&0xffff));
-    if(pc98_dispatch_guest_int(m,cpu,vector)){
+    /* Reached through a BIOS entry: the caller chained to the BIOS, so the
+       service runs here whatever the IVT now points to.  Hardware IRQ
+       vectors have no BIOS service; their entry only returns. */
+    int chained = int_entry_vector(cpu) == vector;
+    if(chained && getenv("PC98_TRACE_INTS")) fprintf(stderr,"INT %02X chained\n",vector);
+    if(chained && vector >= PC98_IRQ_VECTOR_FIRST && vector <= PC98_IRQ_VECTOR_LAST){
         return TRUE;
     }
+    if(!chained && pc98_dispatch_guest_int(m,cpu,vector)){
+        return TRUE;
+    }
+    if(chained){
+        pc98_bios_service(m,cpu,vector);
+        return TRUE;
+    }
+    return pc98_bios_service(m,cpu,vector);
+}
+
+static BOOL pc98_bios_service(PC98 *m, CPUState *cpu, u8 vector){
     switch(vector){
     case 0x1F:
         if(ah(cpu) == PC98_EXTMEM_COPY){
@@ -2433,6 +2516,7 @@ BOOL pc98_interrupt(CPUState *cpu, u8 vector){
             return TRUE;
         }
         case 0x03: m->bios_key_ready = 0; m->last_key_ascii = 0; set_cf(cpu,0); return TRUE;
+        case 0x14: bios_font_read(m,get_bx(cpu),get_cx(cpu),get_dx(cpu)); return TRUE;
         case 0x04: { u8 group=al(cpu); set_ah(cpu, group<PC98_KEY_GROUP_COUNT ? m->key_groups[group] : 0); return TRUE; }
         case 0x0A: /* set text screen mode: AL bit0 = 40 columns, bit1 = 20 lines */
             m->text.col40 = (u8)(al(cpu) & 1u);
@@ -3559,9 +3643,9 @@ int pc98_load_program_bytes(PC98*m,const char*name,const u8*buf,u32 len){
         install_default_interrupt_stubs(m);
     } else {
         retire_program_vectors(m,resident_top);
-        /* The IVT itself sits below the residents, but the IRET the unused
-           vectors point at does not. */
-        m->mem[0xF0100] = 0xCF;
+        /* The IVT itself sits below the residents, but the BIOS entries the
+           unused vectors point at do not. */
+        install_bios_entries(m);
     }
     pc98_reapply_gdc_clock(m);
     if(!preserve_video_hardware){
