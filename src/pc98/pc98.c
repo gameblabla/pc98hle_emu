@@ -2792,6 +2792,38 @@ static void pc98_pit0_write(PC98 *m, u8 v){
     pc98_pit0_load(m, m->pit0_lsb | ((unsigned)v << 8));
 }
 
+/* Mix the OPNA into opna_ahead up to `cycle`'s place in the frame.
+   E.g. a write at half the frame's cycles first renders half its pairs. */
+static void opna_catch_up(PC98 *m, u64 cycle){
+    if(!m->sound_enabled || !m->gdc_frame_cycles || cycle < m->gdc_frame_start_cycle){
+        return;
+    }
+
+    u64 target = (cycle - m->gdc_frame_start_cycle) * m->audio_frame_pairs / m->gdc_frame_cycles;
+    if(target > m->audio_frame_pairs){
+        target = m->audio_frame_pairs;
+    }
+    if(target > PC98_AUDIO_AHEAD_MAX){
+        target = PC98_AUDIO_AHEAD_MAX;
+    }
+    if(target <= m->opna_ahead_pairs){
+        return;
+    }
+
+    s32 *dst = m->opna_ahead + m->opna_ahead_pairs * 2u;
+    unsigned count = (unsigned)target - m->opna_ahead_pairs;
+    memset(dst, 0, count * 2u * sizeof(*dst));
+    pc98_opna_mix(&m->opna, dst, count);
+    m->opna_ahead_pairs = (u32)target;
+}
+
+static void opna_port_write(PC98 *m, unsigned part, int is_data, u8 v){
+    if(is_data){
+        opna_catch_up(m, m->cpu.cycle_count);
+    }
+    pc98_opna_write(&m->opna, part, is_data, v, m->cpu.cycle_count);
+}
+
 void pc98_port_write(u16 port, u32 value, u32 size){
     PC98 *m=g_machine; (void)size; if(!m) return; u8 v=(u8)value;
     if(getenv("PC98_TRACE_PORTS")) fprintf(stderr,"OUT %04X %02X cs:ip=%04X:%04X\n", port, v, m->cpu.regs.cs, (unsigned)(m->cpu.regs.eip&0xffff));
@@ -2803,11 +2835,11 @@ void pc98_port_write(u16 port, u32 value, u32 size){
         return;
     }
     switch(port){
-    case 0x188: case 0x288: pc98_opna_write(&m->opna, 0, 0, v, m->cpu.cycle_count); return;
-    case 0x18A: case 0x28A: pc98_opna_write(&m->opna, 0, 1, v, m->cpu.cycle_count); return;
+    case 0x188: case 0x288: opna_port_write(m, 0, 0, v); return;
+    case 0x18A: case 0x28A: opna_port_write(m, 0, 1, v); return;
     case 0x18C: case 0x18E:
         if(!pc98_pcm86_opna_extended(&m->pcm86)) return;
-        pc98_opna_write(&m->opna, 1, port == 0x18E, v, m->cpu.cycle_count);
+        opna_port_write(m, 1, port == 0x18E, v);
         return;
     case PCM86_PORT_ID: case PCM86_PORT_STATUS: case PCM86_PORT_FIFO:
     case PCM86_PORT_DAC: case PCM86_PORT_DATA:
@@ -3538,11 +3570,18 @@ static s16 clamp16(s32 v){
 
 static void board_render(PC98 *m, s16 *out, unsigned frames){
     s32 mix[BOARD_MIX_FRAMES * 2];
+    unsigned ahead = m->opna_ahead_pairs < frames ? m->opna_ahead_pairs : frames;
+    unsigned done = 0;
 
     while(frames){
         unsigned count = frames < BOARD_MIX_FRAMES ? frames : BOARD_MIX_FRAMES;
         memset(mix, 0, count * 2u * sizeof(*mix));
-        pc98_opna_mix(&m->opna, mix, count);
+
+        /* OPNA pairs mixed mid-frame come first, the rest are mixed now. */
+        unsigned early = done < ahead ? ahead - done : 0;
+        early = early < count ? early : count;
+        memcpy(mix, m->opna_ahead + done * 2u, early * 2u * sizeof(*mix));
+        pc98_opna_mix(&m->opna, mix + early * 2u, count - early);
         pc98_pcm86_mix(&m->pcm86, mix, count);
 
         for(unsigned i = 0; i < count * 2u; i++){
@@ -3551,11 +3590,14 @@ static void board_render(PC98 *m, s16 *out, unsigned frames){
 
         frames -= count;
         out += count * 2u;
+        done += count;
     }
+    m->opna_ahead_pairs = 0;
 }
 
 void pc98_render_audio(PC98 *m, s16 *out, unsigned frames){
     memset(out, 0, (size_t)frames * 4u);
+    m->audio_frame_pairs = frames;
     if(m->sound_enabled){
         board_render(m, out, frames);
     }

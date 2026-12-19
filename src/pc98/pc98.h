@@ -40,6 +40,8 @@ enum PC98GdcMode1 {
 
 enum { PC98_DISK_B_MAX = 16, HDI_IMAGE_PATH = 512 };
 
+#define PC98_AUDIO_AHEAD_MAX 4096u   /* stereo pairs */
+
 typedef struct {
     CPUState cpu;
     u8 *mem;
@@ -260,6 +262,13 @@ typedef struct {
     u32 scanout_rgb[PC98_GFX_H][PC98_GFX_W];
     u16 scanout_lines_done;
     u8 scanout_valid;
+
+    /* OPNA audio rendered on demand, like the scanout: before a register
+       write, the frame's audio up to that cycle is mixed into opna_ahead,
+       so notes start where the CPU played them, not at the frame start. */
+    s32 opna_ahead[PC98_AUDIO_AHEAD_MAX * 2];
+    u32 opna_ahead_pairs;
+    u32 audio_frame_pairs;      /* pairs per frame, from the last render */
     u8 scanout_active;
     u16 int_vec_seg[256];
 

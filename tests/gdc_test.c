@@ -851,7 +851,73 @@ static int test_board_mix_headroom(void){
     return failed;
 }
 
+
+/* PMD and other drivers write the OPNA mid-frame on timer IRQs.  A key-on
+   halfway through a frame must sound from the middle of that frame's
+   audio, not from its start: otherwise every note snaps to the 56 Hz
+   video grid and rhythms jitter by up to 17.7 ms. */
+enum {
+    TIMING_PAIRS = 800,             /* audio pairs per video frame */
+    TIMING_FRAME_CYCLES = 280000,   /* CPU cycles per video frame */
+    TIMING_SILENT = 16,             /* |sample| at most this is silence */
+    TIMING_SLACK = 8,               /* pairs of tolerance at the key-on */
+};
+
+static int test_opna_midframe_keyon(void){
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+    m->sound_enabled = 1;
+    s16 *out = calloc(TIMING_PAIRS * 2, sizeof(s16));
+    pc98_render_audio(m, out, TIMING_PAIRS);
+
+    /* Channel 1, algorithm 7, all slots audible, key off. */
+    m->gdc_frame_start_cycle = m->cpu.cycle_count;
+    m->gdc_frame_cycles = TIMING_FRAME_CYCLES;
+    fm_write(0xB0, 0x07);
+    fm_write(0xB4, 0xC0);
+    for(unsigned s = 0; s < 4; s++){
+        fm_write((u8)(0x30 + s * 4), 0x01);
+        fm_write((u8)(0x40 + s * 4), 0x00);
+        fm_write((u8)(0x50 + s * 4), 0x1F);
+        fm_write((u8)(0x60 + s * 4), 0x00);
+        fm_write((u8)(0x70 + s * 4), 0x00);
+        fm_write((u8)(0x80 + s * 4), 0x00);
+    }
+    fm_write(0xA4, 0x22);
+    fm_write(0xA0, 0x69);
+
+    /* Key on at the middle of the frame, render the frame at its end. */
+    m->cpu.cycle_count += TIMING_FRAME_CYCLES / 2;
+    fm_write(0x28, 0xF0);
+    m->cpu.cycle_count += TIMING_FRAME_CYCLES / 2;
+    pc98_render_audio(m, out, TIMING_PAIRS);
+
+    unsigned first = TIMING_PAIRS;
+    for(unsigned i = 0; out && i < TIMING_PAIRS; i++){
+        if(abs(out[i * 2]) > TIMING_SILENT){
+            first = i;
+            break;
+        }
+    }
+
+    unsigned want = TIMING_PAIRS / 2;
+    int failed = first + TIMING_SLACK < want || first > want + TIMING_SLACK;
+    if(failed){
+        fprintf(stderr, "mid-frame key-on sounds at pair %u, want %u\n", first, want);
+    }
+    free(out);
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
 int main(void){
+    if(test_opna_midframe_keyon()){
+        return 1;
+    }
     if(test_board_mix_headroom()){
         return 1;
     }
