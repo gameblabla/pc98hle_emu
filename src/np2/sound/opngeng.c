@@ -7,6 +7,9 @@
 #include <sound/opngen.h>
 #include "opngencfg.h"
 
+/* Channels to compute in opngen_getpcm, a bit each (PC98_SOUND_SOLO, pc98/opna.c). */
+UINT opngen_solo_mask = ~0u;
+
 #if defined(OPNGENX86)
 extern char envshift[EVC_ENT];
 extern char sinshift[SIN_ENT];
@@ -144,7 +147,7 @@ void SOUNDCALL opngen_getpcm(OPNGEN opngen, SINT32 *pcm, UINT count)
 				for (i = 0; i < opngen->playchannels; i++)
 				{
 					ch = &opngen->opnch[i];
-					if (ch->playing & ch->outslot)
+					if ((ch->playing & ch->outslot) && ((opngen_solo_mask >> i) & 1))
 					{
 						calcratechannel(opngen, ch);
 						playing++;

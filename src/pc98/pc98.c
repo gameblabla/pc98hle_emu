@@ -2817,7 +2817,50 @@ static void opna_catch_up(PC98 *m, u64 cycle){
     m->opna_ahead_pairs = (u32)target;
 }
 
+/* PC98_SOUND_LOG=FILE: every sound-chip write, for music converters.
+   "O cycle part A|D v" for the OPNA, "P cycle port v | DS:DI bytes" for
+   86 PCM volume writes: a driver's DI there points at its part's state
+   (PMD86: note, voice), which the FIFO samples do not carry. */
+enum { SOUND_LOG_STATE_BYTES = 128 };
+
+static FILE *sound_log(void){
+    static FILE *f;
+    static int opened;
+    if(opened){
+        return f;
+    }
+    opened = 1;
+    const char *path = getenv("PC98_SOUND_LOG");
+    if(path){
+        f = fopen(path, "w");
+    }
+    if(f){
+        fprintf(f, "# cpu_hz %.0f\n", g_machine->cpu_hz);
+    }
+    return f;
+}
+
+static void sound_log_pcm(PC98 *m, u16 port, u8 v){
+    FILE *f = sound_log();
+    if(!f){
+        return;
+    }
+
+    const CPURegisters *r = &m->cpu.regs;
+    u32 base = ((u32)r->ds << 4);
+    fprintf(f, "P %llu %04X %02X |", (unsigned long long)m->cpu.cycle_count, port, v);
+    for(unsigned i = 0; i < SOUND_LOG_STATE_BYTES; i++){
+        u32 a = base + ((r->edi + i) & 0xFFFFu);
+        fprintf(f, " %02X", a < m->cpu.memory_size ? m->cpu.memory[a] : 0u);
+    }
+    fputc('\n', f);
+}
+
 static void opna_port_write(PC98 *m, unsigned part, int is_data, u8 v){
+    FILE *log = sound_log();
+    if(log){
+        fprintf(log, "O %llu %u %c %02X\n", (unsigned long long)m->cpu.cycle_count, part, is_data ? 'D' : 'A', v);
+    }
     if(is_data){
         opna_catch_up(m, m->cpu.cycle_count);
     }
@@ -2843,6 +2886,9 @@ void pc98_port_write(u16 port, u32 value, u32 size){
         return;
     case PCM86_PORT_ID: case PCM86_PORT_STATUS: case PCM86_PORT_FIFO:
     case PCM86_PORT_DAC: case PCM86_PORT_DATA:
+        if(port == PCM86_PORT_STATUS){
+            sound_log_pcm(m, port, v);
+        }
         pc98_pcm86_write(&m->pcm86, port, v, m->cpu.cycle_count);
         return;
     case MPU_DATA_C0: case MPU_DATA_E0: pc98_midi_write(m->midi, v); return;
@@ -3582,7 +3628,9 @@ static void board_render(PC98 *m, s16 *out, unsigned frames){
         early = early < count ? early : count;
         memcpy(mix, m->opna_ahead + done * 2u, early * 2u * sizeof(*mix));
         pc98_opna_mix(&m->opna, mix + early * 2u, count - early);
-        pc98_pcm86_mix(&m->pcm86, mix, count);
+        if(pc98_sound_heard(SOUND_SOLO_PCM86)){
+            pc98_pcm86_mix(&m->pcm86, mix, count);
+        }
 
         for(unsigned i = 0; i < count * 2u; i++){
             out[i] = clamp16(mix[i] >> BOARD_HEADROOM);

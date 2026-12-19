@@ -1,5 +1,6 @@
 #include "pc98/opna.h"
 #include <string.h>
+#include <stdlib.h>
 
 /* ---- timers ---------------------------------------------------------
    This follows NP2/DOSBox-X's fmtimer.c, which is the reference the game's
@@ -216,7 +217,7 @@ void pc98_opna_set_clocks(PC98Opna *o, double cpu_hz, unsigned sample_rate){
 
 /* ---- rendering ------------------------------------------------------ */
 
-static s32 opna_ssg_sample(PC98Opna *o){
+static s32 opna_ssg_sample(PC98Opna *o, u32 heard){
     static const u16 ssg_vol[16] = {
         0, 40, 60, 86, 124, 186, 264, 440, 518, 840, 1196, 1526, 2016, 2602, 3300, 4096
     };
@@ -232,6 +233,9 @@ static s32 opna_ssg_sample(PC98Opna *o){
         int tone_off = (o->ssg_mixer >> i) & 1u;
         int noise_off = (o->ssg_mixer >> (i+3)) & 1u;
         int level = (tone_off ? 1 : s->level) & (noise_off ? 1 : o->ssg_noise_level);
+        if(!((heard >> i) & 1u)){
+            continue;
+        }
         if(level) mix += ssg_vol[s->volume & 0x0Fu];
         else mix -= ssg_vol[s->volume & 0x0Fu];
     }
@@ -246,13 +250,50 @@ static s32 opna_ssg_sample(PC98Opna *o){
     return mix;
 }
 
+/* PC98_SOUND_SOLO=SOURCE: only one source is heard, to record it alone:
+   fm0..fm5, ssg0..ssg2, rhythm, adpcm, pcm86 (pc98_sound_solo). */
+extern UINT opngen_solo_mask;
+
+static u32 sound_solo(void){
+    static const char *const names[SOUND_SOLO_SOURCES] = {
+        "fm0", "fm1", "fm2", "fm3", "fm4", "fm5", "ssg0", "ssg1", "ssg2", "rhythm", "adpcm", "pcm86"
+    };
+    static int parsed;
+    static u32 mask = ~0u;
+    if(parsed){
+        return mask;
+    }
+    parsed = 1;
+
+    const char *solo = getenv("PC98_SOUND_SOLO");
+    if(!solo){
+        return mask;
+    }
+    for(unsigned i = 0; i < SOUND_SOLO_SOURCES; i++){
+        if(strcmp(solo, names[i]) == 0){
+            mask = 1u << i;
+        }
+    }
+    opngen_solo_mask = mask & 0x3Fu;
+    return mask;
+}
+
+int pc98_sound_heard(unsigned source){
+    return (sound_solo() >> source) & 1u;
+}
+
 void pc98_opna_mix(PC98Opna *o, s32 *mix, unsigned frames){
+    u32 heard = sound_solo();
     opngen_getpcm(&o->fm, mix, frames);
-    adpcm_getpcm(&o->adpcm, mix, frames);
-    rhythm_getpcm(&o->rhythm, mix, frames);
+    if(heard & (1u << SOUND_SOLO_ADPCM)){
+        adpcm_getpcm(&o->adpcm, mix, frames);
+    }
+    if(heard & (1u << SOUND_SOLO_RHYTHM)){
+        rhythm_getpcm(&o->rhythm, mix, frames);
+    }
 
     for(unsigned n = 0; n < frames; n++){
-        s32 ssg = opna_ssg_sample(o);
+        s32 ssg = opna_ssg_sample(o, heard >> SOUND_SOLO_SSG0);
         mix[n * 2u] += ssg;
         mix[n * 2u + 1u] += ssg;
     }

@@ -71,4 +71,11 @@ void pc98_opna_ack_irq(PC98Opna *o);
    clamps once, after the PCM. */
 void pc98_opna_mix(PC98Opna *o, s32 *mix, unsigned frames);
 
+/* Sound sources PC98_SOUND_SOLO can single out (opna.c). */
+enum {
+    SOUND_SOLO_FM0 = 0, SOUND_SOLO_SSG0 = 6, SOUND_SOLO_RHYTHM = 9,
+    SOUND_SOLO_ADPCM = 10, SOUND_SOLO_PCM86 = 11, SOUND_SOLO_SOURCES = 12
+};
+int pc98_sound_heard(unsigned source);
+
 #endif
