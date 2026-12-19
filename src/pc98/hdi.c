@@ -275,6 +275,54 @@ HDIFile*hdi_find(HDI*h,const char*dos_path){
     return NULL;
 }
 
+/* DOS wildcard match on the last path component ('?' one character, '*' any
+   run), as FindFirst compares names: "M.???" matches M.EXE, not MSZ.COM. */
+static const char *last_name(const char *p){
+    const char *s1=strrchr(p,'\\');
+    const char *s2=strrchr(p,'/');
+    const char *s=s1>s2?s1:s2;
+    return s ? s+1 : p;
+}
+
+static int name_match(const char *pat, const char *name){
+    const char *p=last_name(pat);
+    const char *n=last_name(name);
+    const char *star=NULL;
+    const char *retry=NULL;
+    while(*n){
+        if(*p=='?' || toupper((unsigned char)*p)==toupper((unsigned char)*n)){
+            p++;
+            n++;
+            continue;
+        }
+        if(*p=='*'){
+            star=p++;
+            retry=n;
+            continue;
+        }
+        if(star){
+            p=star+1;
+            n=++retry;
+            continue;
+        }
+        return 0;
+    }
+    while(*p=='*'){
+        p++;
+    }
+    return *p==0;
+}
+
+/* The first file at index from or later matching pattern, or -1. */
+int hdi_search(HDI *h, const char *pattern, int from){
+    for(int i=from<0?0:from;i<h->count;i++){
+        if(h->files[i].path[0] && name_match(pattern,h->files[i].path)){
+            return i;
+        }
+    }
+    return -1;
+}
+
 void hdi_list(HDI*h){
     fprintf(stderr,"HDI FAT mounted: base=%u, %u-byte sectors, %u files, streaming image I/O\n",h->base,h->bps,h->count);
     for(int i=0;i<h->count&&i<32;i++)fprintf(stderr,"  %-40s %8u %s\n",h->files[i].path,h->files[i].size,(h->files[i].attr&0x10)?"<DIR>":"");

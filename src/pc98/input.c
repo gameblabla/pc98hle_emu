@@ -115,6 +115,10 @@ void pc98_key_event(PC98 *m, u8 code, enum PC98KeyState state){
     }
 
     pc98_set_keycode(m, code, state);
+    if(state == PC98_KEY_DOWN){
+        m->bios_key_scan = code;
+        m->bios_key_ready = 1;
+    }
     u8 next = (u8)((m->key_queue_write + 1u) & KEY_QUEUE_MASK);
     if(next == m->key_queue_read){
         return;

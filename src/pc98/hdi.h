@@ -47,5 +47,6 @@ int hdi_read_file(HDI *h, const HDIFile *f, u32 pos, u8 *dst, u32 len);
 int hdi_read_file_all(HDI *h, const HDIFile *f, u8 **out, u32 *out_len);
 HDIFile *hdi_create(HDI *h, const char *dos_path);
 int hdi_write_file(HDI *h, HDIFile *f, u32 pos, const u8 *src, u32 len);
+int hdi_search(HDI *h, const char *pattern, int from);
 void hdi_list(HDI *h);
 #endif

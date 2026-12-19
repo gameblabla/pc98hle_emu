@@ -206,7 +206,7 @@ typedef struct { const char *name; u8 code; char ascii; } KeyName;
 
 static const KeyName KEYS[] = {
     {"RETURN",0x1c,'\r'}, {"SPACE",0x34,' '},
-    {"Z",0x29,0}, {"X",0x2a,0}, {"T",0x14,0}, {"F",0x20,0}, {"B",0x2d,0}, {"H",0x22,0},
+    {"Z",0x29,'z'}, {"X",0x2a,'x'}, {"T",0x14,'t'}, {"F",0x20,'f'}, {"B",0x2d,'b'}, {"H",0x22,'h'},
     {"KP8",0x43,0}, {"P1UP",0x43,0},
     {"KP4",0x46,0}, {"P1LEFT",0x46,0},
     {"KP2",0x4b,0}, {"P1DOWN",0x4b,0},
@@ -214,7 +214,9 @@ static const KeyName KEYS[] = {
     {"UP",0x3a,0}, {"DOWN",0x3d,0}, {"LEFT",0x3b,0}, {"RIGHT",0x3c,0},
     {"ESC",0x00,0x1b}, {"TAB",0x0f,'\t'}, {"BS",0x0e,8}, {"SHIFT",0x70,0}, {"CTRL",0x74,0},
     {"F1",0x62,0}, {"F2",0x63,0}, {"F3",0x64,0}, {"F4",0x65,0}, {"F5",0x66,0},
-    {"Y",0x15,0}, {"N",0x2f,0}, {"A",0x1d,0}, {"S",0x1e,0},
+    {"Y",0x15,'y'}, {"N",0x2e,'n'}, {"M",0x2f,'m'}, {"A",0x1d,'a'}, {"S",0x1e,'s'},
+    {"1",0x01,'1'}, {"2",0x02,'2'}, {"3",0x03,'3'}, {"4",0x04,'4'}, {"5",0x05,'5'},
+    {"6",0x06,'6'}, {"7",0x07,'7'}, {"8",0x08,'8'}, {"9",0x09,'9'}, {"0",0x0a,'0'},
 };
 
 /* A named key through the keyboard controller: scan code queued, IRQ raised,
@@ -223,6 +225,8 @@ int session_key_event(Session *s, const char *name, enum PC98KeyState state){
     if(!s || !s->opened || !name) return 0;
     for(size_t i=0;i<sizeof(KEYS)/sizeof(KEYS[0]);i++){
         if(strcasecmp(name,KEYS[i].name)) continue;
+        /* DOS console input reads the character, not the scan code. */
+        if(state == PC98_KEY_DOWN && KEYS[i].ascii) s->m.last_key_ascii = (u8)KEYS[i].ascii;
         pc98_key_event(&s->m,KEYS[i].code,state);
         return 1;
     }

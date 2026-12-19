@@ -75,6 +75,24 @@ static const char *write_vfd(const unsigned char *img){
     return path;
 }
 
+/* FindFirst/FindNext walk only the names matching the pattern: after
+   M.EXE, "M.???" must not return MSZ.COM (COMMAND.COM runs what it finds). */
+static void test_search(void){
+    static HDI h;
+    const char *names[]={"V_ANGEL\\KIN.COM","V_ANGEL\\M.EXE","V_ANGEL\\MSZ.COM","V_ANGEL\\M.BAT"};
+    memset(&h,0,sizeof(h));
+    for(int i=0;i<4;i++) snprintf(h.files[i].path,HDI_MAX_PATH,"%s",names[i]);
+    h.count=4;
+
+    int i=hdi_search(&h,"V_ANGEL\\M.???",0);
+    CHECK(i==1);
+    i=hdi_search(&h,"V_ANGEL\\M.???",i+1);
+    CHECK(i==3);
+    CHECK(hdi_search(&h,"V_ANGEL\\M.???",i+1)<0);
+    CHECK(hdi_search(&h,"*.COM",0)==0);
+    CHECK(hdi_search(&h,"*.COM",1)==2);
+}
+
 int main(void){
     static unsigned char img[SECTORS*SEC];
     make_fat(img);
@@ -108,6 +126,7 @@ int main(void){
 
     hdi_unmount(&h);
     remove(path);
+    test_search();
     if(failures){ fprintf(stderr,"hdi_test: %d failures\n",failures); return 1; }
     printf("hdi_test: ok\n");
     return 0;

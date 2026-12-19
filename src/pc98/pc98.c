@@ -119,7 +119,6 @@ static u16 get_ds(CPUState*c);
 static void resolve_exec_name(PC98*m,const char*in,char*out,size_t cap);
 static void fill_dta(PC98*m, HDIFile*f);
 static int load_hdi_program_file(PC98*m,const char*name,HDIFile*f);
-static int wildcard_match(const char*pat,const char*name);
 static int pc98_mount_host_dir_for_program(PC98*m,const char*program_path);
 static void setup_psp_fcb(PC98 *m, const char *tail);
 static u8 parse_fcb(PC98 *m, CPUState *cpu);
@@ -2087,6 +2086,25 @@ static void pc98_create_psp(PC98 *m, u16 child_seg){
     memcpy(m->mem + child + 0x80, m->mem + parent + 0x80, 0x80);
 }
 
+/* Unshifted characters of the PC-98 keyboard by scan code (0 = none), as
+   the keyboard BIOS stores them beside the scan code. */
+static const char BIOS_KEY_CHARS[0x35] = {
+    0x1b,'1','2','3','4','5','6','7','8','9','0','-','^','\\',0x08,0x09,
+    'q','w','e','r','t','y','u','i','o','p','@','[',0x0d,'a','s','d',
+    'f','g','h','j','k','l',';',':',']','z','x','c','v','b','n','m',
+    ',','.','/','_',' '
+};
+
+/* The INT 18h key word: scan code << 8 | character. */
+static u16 bios_key_word(const PC98 *m){
+    u8 scan = m->bios_key_scan;
+    u8 ch = m->last_key_ascii;
+    if(!ch && scan < sizeof(BIOS_KEY_CHARS)){
+        ch = (u8)BIOS_KEY_CHARS[scan];
+    }
+    return (u16)(scan << 8 | ch);
+}
+
 BOOL pc98_interrupt(CPUState *cpu, u8 vector){
     PC98 *m=g_machine; if(!m) return FALSE;
     if(m->djgpp_mode) return djgpp_pm_interrupt(m, cpu, vector);
@@ -2316,8 +2334,8 @@ BOOL pc98_interrupt(CPUState *cpu, u8 vector){
             set_ax(cpu,1);
             set_cf(cpu,1);
             return TRUE;
-        case 0x4e: { char p[HDI_MAX_PATH]; dos_path_from_guest(m,p,sizeof(p),get_ds(cpu),get_dx(cpu)); if(getenv("PC98_TRACE_DOS_FILES")) fprintf(stderr,"DOS find %s\n",p); m->find_index=-1; for(int i=0;i<m->hdi.count;i++){ if(wildcard_match(p,m->hdi.files[i].path)){ m->find_index=i; fill_dta(m,&m->hdi.files[i]); set_cf(cpu,0); return TRUE; } } set_ax(cpu,18); set_cf(cpu,1); return TRUE; }
-        case 0x4f: { if(m->find_index>=0){ for(int i=m->find_index+1;i<m->hdi.count;i++){ if(m->hdi.files[i].path[0]){ m->find_index=i; fill_dta(m,&m->hdi.files[i]); set_cf(cpu,0); return TRUE; } } } set_ax(cpu,18); set_cf(cpu,1); return TRUE; }
+        case 0x4e: { char p[HDI_MAX_PATH]; dos_path_from_guest(m,p,sizeof(p),get_ds(cpu),get_dx(cpu)); if(getenv("PC98_TRACE_DOS_FILES")) fprintf(stderr,"DOS find %s\n",p); snprintf(m->find_pat,sizeof(m->find_pat),"%s",p); m->find_index=hdi_search(&m->hdi,p,0); if(m->find_index>=0){ fill_dta(m,&m->hdi.files[m->find_index]); set_cf(cpu,0); return TRUE; } set_ax(cpu,18); set_cf(cpu,1); return TRUE; }
+        case 0x4f: { if(m->find_index>=0){ m->find_index=hdi_search(&m->hdi,m->find_pat,m->find_index+1); } if(m->find_index>=0){ fill_dta(m,&m->hdi.files[m->find_index]); set_cf(cpu,0); return TRUE; } set_ax(cpu,18); set_cf(cpu,1); return TRUE; }
         case 0x4b: {
             char path[HDI_MAX_PATH], resolved[HDI_MAX_PATH];
             char tail[128];
@@ -2400,6 +2418,21 @@ BOOL pc98_interrupt(CPUState *cpu, u8 vector){
         return TRUE;
     case 0x18: /* PC-98 BIOS: keyboard and CRT display control */
         switch(ah(cpu)){
+        /* Keyboard BIOS: AX = scan code << 8 | character.  00h waits by
+           running the INT again until a key arrives, so frames (and timed
+           input) keep advancing; 01h only looks (BH = 1 when a key waits). */
+        case 0x00:
+            if(!m->bios_key_ready && !m->last_key_ascii){ cpu->regs.eip -= 2; return TRUE; }
+            set_ax(cpu,bios_key_word(m));
+            m->bios_key_ready = 0; m->last_key_ascii = 0;
+            return TRUE;
+        case 0x01: {
+            int ready = m->bios_key_ready || m->last_key_ascii;
+            set_ax(cpu,bios_key_word(m));
+            cpu->regs.ebx = (cpu->regs.ebx & 0xffff00ffu) | (ready ? 0x100u : 0u);
+            return TRUE;
+        }
+        case 0x03: m->bios_key_ready = 0; m->last_key_ascii = 0; set_cf(cpu,0); return TRUE;
         case 0x04: { u8 group=al(cpu); set_ah(cpu, group<PC98_KEY_GROUP_COUNT ? m->key_groups[group] : 0); return TRUE; }
         case 0x0A: /* set text screen mode: AL bit0 = 40 columns, bit1 = 20 lines */
             m->text.col40 = (u8)(al(cpu) & 1u);
@@ -3132,34 +3165,6 @@ static void resolve_exec_name(PC98*m,const char*in,char*out,size_t cap){
 }
 
 static const char* base_name(const char*p){ const char*s1=strrchr(p,'\\'); const char*s2=strrchr(p,'/'); const char*s=s1>s2?s1:s2; return s? s+1:p; }
-static int wildcard_match(const char*pat,const char*name){
-    const char *p=base_name(pat);
-    const char *n=base_name(name);
-    const char *star=NULL;
-    const char *retry=NULL;
-    while(*n){
-        if(*p=='?' || toupper((unsigned char)*p)==toupper((unsigned char)*n)){
-            p++;
-            n++;
-            continue;
-        }
-        if(*p=='*'){
-            star=p++;
-            retry=n;
-            continue;
-        }
-        if(star){
-            p=star+1;
-            n=++retry;
-            continue;
-        }
-        return 0;
-    }
-    while(*p=='*'){
-        p++;
-    }
-    return *p==0;
-}
 static void fill_dta(PC98*m, HDIFile*f){
     u32 a=phys(m->dta_seg,m->dta_off); memset(m->mem+a,0,43); m->mem[a+21]=f->attr;
     m->mem[a+26]=(u8)(f->size&255); m->mem[a+27]=(u8)((f->size>>8)&255); m->mem[a+28]=(u8)((f->size>>16)&255); m->mem[a+29]=(u8)((f->size>>24)&255);

@@ -138,6 +138,8 @@ typedef struct {
     u8 cgrom_right_half;
     u8 key_groups[PC98_KEY_GROUP_COUNT];
     u8 last_key_ascii;
+    u8 bios_key_scan;      /* scan code of the last key pressed, for INT 18h */
+    u8 bios_key_ready;     /* a key press INT 18h AH=00h has not returned yet */
     u8 key_uart_data;
     u8 key_uart_mode;
     u8 key_uart_cmd;
@@ -179,6 +181,7 @@ typedef struct {
     struct { u16 seg; u16 paras; u8 used; } dos_mem_blocks[PC98_DOS_MEM_BLOCKS];
     u16 dta_seg, dta_off;
     int find_index;
+    char find_pat[HDI_MAX_PATH];   /* the FindFirst pattern FindNext continues */
     u16 int_vec_off[256];
 
     /* PC-98 text (character) layer and its master GDC. */
