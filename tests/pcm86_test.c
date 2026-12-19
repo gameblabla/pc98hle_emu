@@ -96,13 +96,13 @@ static void test_output(void){
     pc98_pcm86_run(&p, 200000);
 
     enum { FRAMES = 256 };
-    s16 out[FRAMES * 2];
+    s32 out[FRAMES * 2];
     memset(out, 0, sizeof(out));
-    pc98_pcm86_render(&p, out, FRAMES);
+    pc98_pcm86_mix(&p, out, FRAMES);
 
     int seen = 0;
     for(unsigned i = 0; i < FRAMES * 2; i++){
-        seen += out[i] == (s16)SAMPLE;
+        seen += out[i] == (s32)SAMPLE;
     }
     check(seen > FRAMES, "FIFO samples missing from output");
 }
@@ -114,9 +114,9 @@ static void test_volume(void){
     pc98_pcm86_write(&p, PORT_STATUS, PCM_VOLUME | ATTENUATION, 0);
     pc98_pcm86_run(&p, 200000);
 
-    s16 out[2] = { 0, 0 };
-    pc98_pcm86_render(&p, out, 1);
-    s16 expect = (s16)(SAMPLE * (15 - ATTENUATION) / 15);
+    s32 out[2] = { 0, 0 };
+    pc98_pcm86_mix(&p, out, 1);
+    s32 expect = SAMPLE * (15 - ATTENUATION) / 15;
     check(out[0] >= expect - 1 && out[0] <= expect + 1, "PCM volume ignored");
 }
 

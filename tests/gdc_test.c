@@ -780,7 +780,81 @@ static int test_pcm86_board_id(void){
     return failed;
 }
 
+/* FM and PCM meet in the 86 board's analog mixer, which does not clip.
+   Two full FM carriers plus half-scale PCM must reach the output whole:
+   below the 16-bit rails, and above what a 16-bit FM pre-clamp leaves. */
+enum {
+    PCM86_FIFO_PORT = 0xA468,
+    PCM86_DAC_PORT = 0xA46A,
+    PCM86_DATA_PORT = 0xA46C,
+    PCM86_PLAY_44K = 0x80,
+    PCM86_8BIT_STEREO = 0x70,
+    PCM_HALF_SCALE = 0x40,          /* +16384 once widened to 16 bits */
+    MIX_TEST_FRAMES = 2048,
+    MIX_DRAIN_CYCLES = 800000,      /* > 2048 samples at 44.1 kHz, 16 MHz */
+    FM_CLAMP_PLUS_PCM = 24576,      /* (32767 + 16384) / 2 */
+    S16_MAX = 32767,
+};
+
+static void fm_write(u8 reg, u8 value){
+    pc98_port_write(OPNA_ADDR_PORT, reg, 1);
+    pc98_port_write(OPNA_DATA_PORT, value, 1);
+}
+
+static int test_board_mix_headroom(void){
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+    m->sound_enabled = 1;
+
+    /* Channel 1, algorithm 7: slots 1 and 2 at TL 0, slots 3 and 4 off. */
+    fm_write(0xB0, 0x07);
+    fm_write(0xB4, 0xC0);
+    for(unsigned s = 0; s < 4; s++){
+        fm_write((u8)(0x30 + s * 4), 0x01);
+        fm_write((u8)(0x40 + s * 4), s < 2 ? 0x00 : 0x7F);
+        fm_write((u8)(0x50 + s * 4), 0x1F);
+        fm_write((u8)(0x60 + s * 4), 0x00);
+        fm_write((u8)(0x70 + s * 4), 0x00);
+        fm_write((u8)(0x80 + s * 4), 0x00);
+    }
+    fm_write(0xA4, 0x22);
+    fm_write(0xA0, 0x69);
+    fm_write(0x28, 0xF0);
+
+    /* Constant half-scale PCM, drained into the DAC queue. */
+    pc98_port_write(PCM86_DAC_PORT, PCM86_8BIT_STEREO, 1);
+    for(unsigned i = 0; i < MIX_TEST_FRAMES * 2; i++){
+        pc98_port_write(PCM86_DATA_PORT, PCM_HALF_SCALE, 1);
+    }
+    pc98_port_write(PCM86_FIFO_PORT, PCM86_PLAY_44K, 1);
+    m->cpu.cycle_count += MIX_DRAIN_CYCLES;
+    pc98_port_read(PCM86_FIFO_PORT, 1);
+
+    s16 *out = calloc(MIX_TEST_FRAMES * 2, sizeof(s16));
+    pc98_render_audio(m, out, MIX_TEST_FRAMES);
+    int peak = 0;
+    for(unsigned i = 0; out && i < MIX_TEST_FRAMES * 2; i++){
+        peak = abs(out[i]) > peak ? abs(out[i]) : peak;
+    }
+
+    int failed = peak >= S16_MAX || peak <= FM_CLAMP_PLUS_PCM;
+    if(failed){
+        fprintf(stderr, "FM+PCM mix peak %d, want %d..%d\n",
+                peak, FM_CLAMP_PLUS_PCM + 1, S16_MAX - 1);
+    }
+    free(out);
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
 int main(void){
+    if(test_board_mix_headroom()){
+        return 1;
+    }
     if(test_pit_irq()){
         return 1;
     }

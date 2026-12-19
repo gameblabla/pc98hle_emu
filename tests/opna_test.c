@@ -69,8 +69,8 @@ static void test_fm_tone(void){
     write_reg(&o, 0, 0x28, 0xF0, 0);          /* key on all slots, channel 1 */
 
     enum { FRAMES = 4410 };
-    s16 *buf = (s16*)calloc(FRAMES * 2, sizeof(s16));
-    pc98_opna_render(&o, buf, FRAMES);
+    s32 *buf = (s32*)calloc(FRAMES * 2, sizeof(s32));
+    pc98_opna_mix(&o, buf, FRAMES);
     int peak = 0, zero_crossings = 0, prev = 0;
     for(unsigned i=0;i<FRAMES;i++){
         int v = buf[i*2];
@@ -85,7 +85,7 @@ static void test_fm_tone(void){
     /* Key off, then let the envelope release; with RR 0 it stays audible, so
        just check the key-off path does not blow up. */
     write_reg(&o, 0, 0x28, 0x00, 0);
-    pc98_opna_render(&o, buf, FRAMES);
+    pc98_opna_mix(&o, buf, FRAMES);
     free(buf);
 }
 
@@ -108,22 +108,22 @@ static void test_fnum_latch(void){
     PC98Opna base;
     PC98Opna changed;
     enum { TEST_FRAMES = 64 };
-    s16 base_buf[TEST_FRAMES * 2];
-    s16 changed_buf[TEST_FRAMES * 2];
+    s32 base_buf[TEST_FRAMES * 2] = {0};
+    s32 changed_buf[TEST_FRAMES * 2] = {0};
 
     setup_latch_tone(&base);
     setup_latch_tone(&changed);
 
     /* A4h is a latch. Pitch changes only when A0h commits both bytes. */
     write_reg(&changed, 0, 0xA4, 0x3F, 0);
-    pc98_opna_render(&base, base_buf, TEST_FRAMES);
-    pc98_opna_render(&changed, changed_buf, TEST_FRAMES);
+    pc98_opna_mix(&base, base_buf, TEST_FRAMES);
+    pc98_opna_mix(&changed, changed_buf, TEST_FRAMES);
 
     check(memcmp(base_buf, changed_buf, sizeof(base_buf)) == 0,
           "FM high frequency latch changes pitch early");
 }
 
-static int sample_peak(const s16 *buf, unsigned frames){
+static int sample_peak(const s32 *buf, unsigned frames){
     int peak = 0;
 
     for(unsigned i = 0; i < frames * 2u; i++){
@@ -139,7 +139,7 @@ static int sample_peak(const s16 *buf, unsigned frames){
 static void test_adpcm(void){
     PC98Opna o;
     enum { TEST_FRAMES = 2048 };
-    s16 buf[TEST_FRAMES * 2];
+    s32 buf[TEST_FRAMES * 2];
     static const u8 data[] = {0x77, 0x77, 0x77, 0xFF};
 
     pc98_opna_reset(&o);
@@ -157,7 +157,7 @@ static void test_adpcm(void){
     }
     write_reg(&o, 1, 0x00, 0x80, 0);
     memset(buf, 0, sizeof(buf));
-    pc98_opna_render(&o, buf, TEST_FRAMES);
+    pc98_opna_mix(&o, buf, TEST_FRAMES);
 
     check(sample_peak(buf, TEST_FRAMES) > 100,
           "ADPCM-B playback is silent");
@@ -166,14 +166,14 @@ static void test_adpcm(void){
 static void test_rhythm(void){
     PC98Opna o;
     enum { TEST_FRAMES = 2048 };
-    s16 buf[TEST_FRAMES * 2];
+    s32 buf[TEST_FRAMES * 2];
 
     pc98_opna_reset(&o);
     write_reg(&o, 0, 0x11, 0x00, 0);
     write_reg(&o, 0, 0x18, 0xC0, 0);
     write_reg(&o, 0, 0x10, 0x01, 0);
     memset(buf, 0, sizeof(buf));
-    pc98_opna_render(&o, buf, TEST_FRAMES);
+    pc98_opna_mix(&o, buf, TEST_FRAMES);
 
     check(sample_peak(buf, TEST_FRAMES) > 100,
           "OPNA rhythm playback is silent");

@@ -3512,11 +3512,52 @@ void pc98_set_audio_rate(PC98 *m, unsigned rate){
     pc98_midi_set_rate(m->midi, rate);
 }
 
+/* 86 board line out.  FM and PCM meet in an analog mixer that does not
+   clip, so they are summed in 32 bits and clamped once.  One full FM
+   carrier is already ~57% of 16-bit scale here (NP2 opngen, volume 128);
+   the 6 dB of headroom lets two loud FM channels plus PCM through, as in
+   Virgin Angel's BGM (unclamped peak ~59000).
+
+     OPNA (FM+SSG+rhythm+ADPCM) --+
+                                  +--> >> BOARD_HEADROOM --> clamp16 --> out
+     86 PCM ----------------------+                                   */
+enum {
+    BOARD_MIX_FRAMES = 512,
+    BOARD_HEADROOM = 1,     /* right shift: -6 dB */
+};
+
+static s16 clamp16(s32 v){
+    if(v > INT16_MAX){
+        return INT16_MAX;
+    }
+    if(v < INT16_MIN){
+        return INT16_MIN;
+    }
+    return (s16)v;
+}
+
+static void board_render(PC98 *m, s16 *out, unsigned frames){
+    s32 mix[BOARD_MIX_FRAMES * 2];
+
+    while(frames){
+        unsigned count = frames < BOARD_MIX_FRAMES ? frames : BOARD_MIX_FRAMES;
+        memset(mix, 0, count * 2u * sizeof(*mix));
+        pc98_opna_mix(&m->opna, mix, count);
+        pc98_pcm86_mix(&m->pcm86, mix, count);
+
+        for(unsigned i = 0; i < count * 2u; i++){
+            out[i] = clamp16(mix[i] >> BOARD_HEADROOM);
+        }
+
+        frames -= count;
+        out += count * 2u;
+    }
+}
+
 void pc98_render_audio(PC98 *m, s16 *out, unsigned frames){
     memset(out, 0, (size_t)frames * 4u);
     if(m->sound_enabled){
-        pc98_opna_render(&m->opna, out, frames);
-        pc98_pcm86_render(&m->pcm86, out, frames);
+        board_render(m, out, frames);
     }
     pc98_midi_render(m->midi, out, frames);
 }

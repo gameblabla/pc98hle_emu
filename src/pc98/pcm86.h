@@ -60,7 +60,7 @@ int  pc98_pcm86_run(PC98Pcm86 *p, u64 cycle);
 int  pc98_pcm86_opna_extended(const PC98Pcm86 *p);
 /* The PIC has taken the request. */
 void pc98_pcm86_ack_irq(PC98Pcm86 *p);
-/* Add the drained samples to interleaved stereo output. */
-void pc98_pcm86_render(PC98Pcm86 *p, s16 *out, unsigned frames);
+/* Add the drained samples to interleaved stereo `mix`, unclamped. */
+void pc98_pcm86_mix(PC98Pcm86 *p, s32 *mix, unsigned frames);
 
 #endif

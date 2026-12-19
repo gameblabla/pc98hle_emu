@@ -240,18 +240,8 @@ u8 pc98_pcm86_read(PC98Pcm86 *p, u16 port, u64 cycle){
     }
 }
 
-static s16 clamp16(int v){
-    if(v > 32767){
-        return 32767;
-    }
-    if(v < -32768){
-        return -32768;
-    }
-    return (s16)v;
-}
-
 /* Linear resampling from the DAC rate to the mixer rate. */
-void pc98_pcm86_render(PC98Pcm86 *p, s16 *out, unsigned frames){
+void pc98_pcm86_mix(PC98Pcm86 *p, s32 *mix, unsigned frames){
     if(!p->sample_rate){
         return;
     }
@@ -270,8 +260,7 @@ void pc98_pcm86_render(PC98Pcm86 *p, s16 *out, unsigned frames){
         const s16 *b = p->out_count > 1 ? p->out[(p->out_read + 1u) & mask] : a;
         double t = p->out_phase;
         for(unsigned c = 0; c < 2; c++){
-            int s = (int)((a[c] + (b[c] - a[c]) * t) * p->volume / VOLUME_MAX);
-            out[i * 2 + c] = clamp16(out[i * 2 + c] + s);
+            mix[i * 2 + c] += (s32)((a[c] + (b[c] - a[c]) * t) * p->volume / VOLUME_MAX);
         }
 
         p->out_phase += step;

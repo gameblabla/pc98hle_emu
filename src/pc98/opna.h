@@ -67,7 +67,8 @@ int  pc98_opna_run_timers(PC98Opna *o, u64 cycle);
 int  pc98_opna_irq_asserted(const PC98Opna *o);
 /* The PIC has taken the request; drop the line until the next overflow. */
 void pc98_opna_ack_irq(PC98Opna *o);
-/* Render interleaved stereo samples. */
-void pc98_opna_render(PC98Opna *o, s16 *out, unsigned frames);
+/* Add interleaved stereo samples to `mix`, unclamped: the board's mixer
+   clamps once, after the PCM. */
+void pc98_opna_mix(PC98Opna *o, s32 *mix, unsigned frames);
 
 #endif

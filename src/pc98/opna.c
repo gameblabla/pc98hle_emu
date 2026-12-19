@@ -247,38 +247,14 @@ static s32 opna_ssg_sample(PC98Opna *o){
     return mix;
 }
 
-void pc98_opna_render(PC98Opna *o, s16 *out, unsigned frames){
-    enum { MIX_FRAMES = 512 };
-    s32 mix[MIX_FRAMES * 2];
+void pc98_opna_mix(PC98Opna *o, s32 *mix, unsigned frames){
+    opngen_getpcm(&o->fm, mix, frames);
+    adpcm_getpcm(&o->adpcm, mix, frames);
+    rhythm_getpcm(&o->rhythm, mix, frames);
 
-    while(frames){
-        unsigned count = frames < MIX_FRAMES ? frames : MIX_FRAMES;
-        memset(mix, 0, count * 2u * sizeof(*mix));
-        opngen_getpcm(&o->fm, mix, count);
-        adpcm_getpcm(&o->adpcm, mix, count);
-        rhythm_getpcm(&o->rhythm, mix, count);
-
-        for(unsigned n = 0; n < count; n++){
-            s32 ssg = opna_ssg_sample(o);
-            s32 left = mix[n * 2u] + ssg;
-            s32 right = mix[n * 2u + 1u] + ssg;
-
-            if(left > 32767){
-                left = 32767;
-            } else if(left < -32768){
-                left = -32768;
-            }
-            if(right > 32767){
-                right = 32767;
-            } else if(right < -32768){
-                right = -32768;
-            }
-
-            out[n * 2u] = (s16)left;
-            out[n * 2u + 1u] = (s16)right;
-        }
-
-        frames -= count;
-        out += count * 2u;
+    for(unsigned n = 0; n < frames; n++){
+        s32 ssg = opna_ssg_sample(o);
+        mix[n * 2u] += ssg;
+        mix[n * 2u + 1u] += ssg;
     }
 }
