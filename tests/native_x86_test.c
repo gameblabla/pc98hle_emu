@@ -225,6 +225,30 @@ static int test_flat_data_limit(void){
     return failed;
 }
 
+/* C0 /4 ib: the count follows the displacement.  "shl byte [bp-1], 4" is
+   C0 66 FF 04; reading the count first shifted [bp+4] by 31 instead. */
+static int test_shl8_imm_disp(void){
+    enum { FRAME = 0x101 };
+    static const unsigned char code[] = { 0xc0, 0x66, 0xff, 0x04 };
+    unsigned char memory[TEST_MEM_SIZE] = { 0 };
+    CPUState cpu;
+    memcpy(memory, code, sizeof(code));
+    memory[FRAME - 1] = 0x37;
+    memory[FRAME + 4] = 0x24;
+    i386_init(&cpu, memory, sizeof(memory));
+    cpu.regs.ebp = FRAME;
+
+    i386_step(&cpu);
+
+    int failed = memory[FRAME - 1] != 0x70 || memory[FRAME + 4] != 0x24 ||
+        cpu.regs.eip != sizeof(code);
+    if(failed){
+        fprintf(stderr, "SHL r/m8, imm8 read its count before the displacement\n");
+    }
+
+    return failed;
+}
+
 int main(void){
     if(test_cmc()){
         return 1;
@@ -247,6 +271,10 @@ int main(void){
     }
 
     if(test_sbb16()){
+        return 1;
+    }
+
+    if(test_shl8_imm_disp()){
         return 1;
     }
 

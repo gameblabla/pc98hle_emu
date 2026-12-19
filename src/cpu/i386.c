@@ -3873,9 +3873,9 @@ static void execute_instruction(CPUState* cpu) {
         case 0xC0: {
             u8 modrm = read8(cpu, cpu->regs.eip++);
             u8 subop = (modrm >> 3) & 0x07;
+            ModRMResult m = decode_modrm32(cpu, modrm);     /* the count follows the displacement */
             u8 count = read8(cpu, cpu->regs.eip++) & 0x1F;
             u8 orig_count = count;
-            ModRMResult m = decode_modrm32(cpu, modrm);
             u8 val = read_rm8(cpu, &m, modrm);
             u8 res = val;
 
