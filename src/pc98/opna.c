@@ -111,13 +111,12 @@ void pc98_opna_write(PC98Opna *o, unsigned part, int is_data, u8 value, u64 cycl
             opngen_setextch(&o->fm, 2, value & 0xC0u);
             return;
         case 0x28: { /* key on/off: bits 7-4 slots, bits 2-0 channel */
-            unsigned channel = value & 0x0Fu;
-            if(channel >= 4u && channel < 7u){
-                channel--;
-            }
-
-            if(channel >= 6u || channel == 3u){
+            unsigned channel = value & 0x07u;
+            if(channel == 3u || channel == 7u){
                 return;
+            }
+            if(channel >= 4u){
+                channel--;
             }
 
             opngen_keyon(&o->fm, channel, value);

@@ -89,6 +89,41 @@ static void test_fm_tone(void){
     free(buf);
 }
 
+/* Key-on code 4 is the first channel of the second bank (PMD part D):
+   codes 0-2 and 4-6 name the six channels, 3 and 7 none. */
+static void test_fm_bank1_keyon(void){
+    static const u8 codes[3] = { 4, 5, 6 };
+    for(unsigned c = 0; c < 3; c++){
+        PC98Opna o;
+        pc98_opna_reset(&o);
+        pc98_opna_set_clocks(&o, 16000000.0, 44100);
+
+        write_reg(&o, 1, (u8)(0xB0 + c), 0x07, 0);
+        write_reg(&o, 1, (u8)(0xB4 + c), 0xC0, 0);
+        for(unsigned s = 0; s < 4; s++){
+            write_reg(&o, 1, (u8)(0x30 + s * 4 + c), 0x01, 0);
+            write_reg(&o, 1, (u8)(0x40 + s * 4 + c), 0x00, 0);
+            write_reg(&o, 1, (u8)(0x50 + s * 4 + c), 0x1F, 0);
+        }
+        write_reg(&o, 1, (u8)(0xA4 + c), 0x22, 0);
+        write_reg(&o, 1, (u8)(0xA0 + c), 0x69, 0);
+        write_reg(&o, 0, 0x28, (u8)(0xF0 | codes[c]), 0);
+
+        enum { FRAMES = 2205 };
+        s32 buf[FRAMES * 2] = { 0 };
+        pc98_opna_mix(&o, buf, FRAMES);
+        int peak = 0;
+        for(unsigned i = 0; i < FRAMES; i++){
+            if(abs(buf[i * 2]) > peak){
+                peak = abs(buf[i * 2]);
+            }
+        }
+        char what[64];
+        snprintf(what, sizeof what, "key-on code %u is silent", codes[c]);
+        check(peak > 1000, what);
+    }
+}
+
 static void setup_latch_tone(PC98Opna *o){
     pc98_opna_reset(o);
     pc98_opna_set_clocks(o, 16000000.0, 44100);
@@ -192,6 +227,7 @@ int main(void){
     test_chip_id();
     test_timers();
     test_fm_tone();
+    test_fm_bank1_keyon();
     test_fnum_latch();
     test_adpcm();
     test_rhythm();
