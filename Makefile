@@ -32,6 +32,8 @@ FONT_TEST_TARGET = tests/font_test
 DBG_TEST_TARGET = tests/dbg_test
 HDI_TEST_TARGET = tests/hdi_test
 PCM86_TEST_TARGET = tests/pcm86_test
+.PHONY: all headless clean run test dist
+
 all: $(TARGET) $(HEADLESS_TARGET)
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LIBS)
@@ -42,6 +44,23 @@ headless: $(HEADLESS_TARGET)
 
 clean:
 	rm -f $(OBJS) $(DEPS) $(TARGET) $(HEADLESS_TARGET) $(TEST_TARGET) $(NATIVE_TEST_TARGET) $(GDC_TEST_TARGET) $(OPNA_TEST_TARGET) $(MIDI_TEST_TARGET) $(FONT_TEST_TARGET) $(DBG_TEST_TARGET) $(HDI_TEST_TARGET) $(PCM86_TEST_TARGET)
+
+DIST_NAME = pc98_hle
+DIST_DIR = dist/$(DIST_NAME)
+DIST_ARCHIVE = dist/$(DIST_NAME).tar.gz
+
+dist:
+	rm -rf $(DIST_DIR)
+	mkdir -p $(DIST_DIR)/src
+	cp -a Makefile $(DIST_DIR)/
+	rsync -a --exclude='*.o' --exclude='*.d' src/. $(DIST_DIR)/src/
+	cp -a General_User.sf2 $(DIST_DIR)/
+	cp -a 98font.ttf $(DIST_DIR)/
+	cp -a README.md $(DIST_DIR)/
+	mkdir -p $(DIST_DIR)/docs
+	cp -a docs/. $(DIST_DIR)/docs/
+	tar -C dist -czf $(DIST_ARCHIVE) $(DIST_NAME)
+	@echo "Created $(DIST_ARCHIVE)"
 run: $(TARGET)
 	./$(TARGET)
 test: $(TEST_TARGET) $(NATIVE_TEST_TARGET) $(GDC_TEST_TARGET) $(OPNA_TEST_TARGET) $(MIDI_TEST_TARGET) $(FONT_TEST_TARGET) $(DBG_TEST_TARGET) $(HDI_TEST_TARGET) $(PCM86_TEST_TARGET)
