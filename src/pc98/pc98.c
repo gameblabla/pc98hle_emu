@@ -68,6 +68,12 @@ static HDIFile *hdi_find_any(PC98 *m, const char *path){
 }
 
 enum {
+    /* PC-9801-86 PCM and board ID (pcm86.h). */
+    PCM86_PORT_ID = 0xA460,
+    PCM86_PORT_STATUS = 0xA466,
+    PCM86_PORT_FIFO = 0xA468,
+    PCM86_PORT_DAC = 0xA46A,
+    PCM86_PORT_DATA = 0xA46C,
     PC98_INT_STUB_SEG = 0xF000,
     PC98_INT_STUB_OFF = 0x0100,
     /* Each vector's BIOS entry: F000:0400 + 4n holds "INT n; IRET".  A
@@ -1417,7 +1423,9 @@ int pc98_init(PC98 *m, int scale){
     memcpy(m->palette, default_pal, sizeof(default_pal));
     memcpy(m->display_palette, default_pal, sizeof(default_pal));
     pc98_opna_reset(&m->opna);
+    pc98_pcm86_reset(&m->pcm86);
     m->cpu_hz = 16000000.0;
+    pc98_pcm86_set_clocks(&m->pcm86, m->cpu_hz, m->opna.sample_rate);
     m->cursor_visible = 1;
     m->system_line_visible = 1;
     m->text_layer_visible = 1;
@@ -2702,10 +2710,14 @@ u32 pc98_port_read(u16 port, u32 size){
        banks, 18Ah/18Eh their data ports. */
     case 0x188: return pc98_opna_read(&m->opna, 0, 0, m->cpu.cycle_count);
     case 0x18A: return pc98_opna_read(&m->opna, 0, 1, m->cpu.cycle_count);
-    case 0x18C: return pc98_opna_read(&m->opna, 1, 0, m->cpu.cycle_count);
-    case 0x18E: return pc98_opna_read(&m->opna, 1, 1, m->cpu.cycle_count);
+    case 0x18C: case 0x18E:
+        if(!pc98_pcm86_opna_extended(&m->pcm86)) return 0xff;
+        return pc98_opna_read(&m->opna, 1, port == 0x18E, m->cpu.cycle_count);
     case 0x288: return pc98_opna_read(&m->opna, 0, 0, m->cpu.cycle_count);
     case 0x28A: return pc98_opna_read(&m->opna, 0, 1, m->cpu.cycle_count);
+    case PCM86_PORT_ID: case PCM86_PORT_STATUS: case PCM86_PORT_FIFO:
+    case PCM86_PORT_DAC: case PCM86_PORT_DATA:
+        return pc98_pcm86_read(&m->pcm86, port, m->cpu.cycle_count);
     /* Roland MPU-PC98II: data and command/status. */
     case MPU_DATA_C0: case MPU_DATA_E0: return pc98_midi_read(m->midi);
     case MPU_STATUS_C0: case MPU_STATUS_E0: return pc98_midi_status(m->midi);
@@ -2793,8 +2805,14 @@ void pc98_port_write(u16 port, u32 value, u32 size){
     switch(port){
     case 0x188: case 0x288: pc98_opna_write(&m->opna, 0, 0, v, m->cpu.cycle_count); return;
     case 0x18A: case 0x28A: pc98_opna_write(&m->opna, 0, 1, v, m->cpu.cycle_count); return;
-    case 0x18C: pc98_opna_write(&m->opna, 1, 0, v, m->cpu.cycle_count); return;
-    case 0x18E: pc98_opna_write(&m->opna, 1, 1, v, m->cpu.cycle_count); return;
+    case 0x18C: case 0x18E:
+        if(!pc98_pcm86_opna_extended(&m->pcm86)) return;
+        pc98_opna_write(&m->opna, 1, port == 0x18E, v, m->cpu.cycle_count);
+        return;
+    case PCM86_PORT_ID: case PCM86_PORT_STATUS: case PCM86_PORT_FIFO:
+    case PCM86_PORT_DAC: case PCM86_PORT_DATA:
+        pc98_pcm86_write(&m->pcm86, port, v, m->cpu.cycle_count);
+        return;
     case MPU_DATA_C0: case MPU_DATA_E0: pc98_midi_write(m->midi, v); return;
     case MPU_STATUS_C0: case MPU_STATUS_E0: pc98_midi_cmd(m->midi, v); return;
     case 0x00: pc98_pic_command(m,0,v); return;
@@ -3078,7 +3096,10 @@ static int pc98_try_deliver_pit_irq(PC98 *m){
 
 static int pc98_try_deliver_fm_irq(PC98 *m){
     if(!m->sound_enabled) return 0;
-    if(!pc98_opna_run_timers(&m->opna, m->cpu.cycle_count)) return 0;
+    /* The OPNA timers and the PCM FIFO share the board's INT5 line. */
+    int opna_irq = pc98_opna_run_timers(&m->opna, m->cpu.cycle_count);
+    int pcm_irq = pc98_pcm86_run(&m->pcm86, m->cpu.cycle_count);
+    if(!opna_irq && !pcm_irq) return 0;
     if(m->pic_isr[1] & 0x10u) return 0;   /* still in service */
     if(m->pic_imr[1] & 0x10u) return 0;   /* IRQ 12 masked */
     if(m->pic_imr[0] & 0x80u) return 0;   /* cascade masked */
@@ -3086,6 +3107,7 @@ static int pc98_try_deliver_fm_irq(PC98 *m){
     m->pic_irr[1] |= 0x10u;
     if(!pc98_raise_irq_vector(m, 0x14)) return 0;
     pc98_opna_ack_irq(&m->opna);
+    pc98_pcm86_ack_irq(&m->pcm86);
     m->pic_irr[1] &= (u8)~0x10u;
     m->pic_isr[1] |= 0x10u;
     /* The slave is cascaded on master IR7; FMP3's handler checks that bit to
@@ -3388,9 +3410,23 @@ static u16 run_com_child(PC98 *m, const char *path, const char *tail){
     u32 frame_span=m->gdc_frame_cycles ? m->gdc_frame_cycles : 20000u;
     c->cycle_count=saved.cycle_count;
     unsigned steps=0;
-    while(!m->dos_child_exit && !c->halted && steps < 200000000u){
-        i386_step(c); steps++;
+    while(!m->dos_child_exit && steps < 200000000u){
+        steps++;
+        if(c->halted && !(c->regs.eflags & EFLAGS_IF)){
+            break;      /* nothing can wake it */
+        }
+        if(c->halted){
+            /* HLT waits for a timer, as in pc98_run_cpu_until. */
+            c->cycle_count += HALT_IDLE_CYCLES;
+        } else {
+            i386_step(c);
+        }
         if(c->cycle_count - m->gdc_frame_start_cycle >= frame_span) m->gdc_frame_start_cycle += frame_span;
+
+        /* Installers time themselves on interrupts: PMD's waittest counts
+           IRQ 0 ticks across a busy loop and never ends without them. */
+        pc98_try_deliver_pit_irq(m);
+        pc98_try_deliver_fm_irq(m);
     }
     m->dos_child_active=0;
     m->gdc_frame_start_cycle=saved_frame_start;
@@ -3456,6 +3492,7 @@ static void read_exec_tail(PC98 *m, CPUState *cpu, char *tail, size_t size){
 void pc98_set_cpu_hz(PC98 *m, double hz){
     m->cpu_hz = hz;
     pc98_opna_set_clocks(&m->opna, hz, m->opna.sample_rate);
+    pc98_pcm86_set_clocks(&m->pcm86, hz, m->opna.sample_rate);
 }
 
 int pc98_load_sf2(PC98 *m, const char *path){
@@ -3471,6 +3508,7 @@ int pc98_load_sf2(PC98 *m, const char *path){
 
 void pc98_set_audio_rate(PC98 *m, unsigned rate){
     pc98_opna_set_clocks(&m->opna, m->cpu_hz, rate);
+    pc98_pcm86_set_clocks(&m->pcm86, m->cpu_hz, rate);
     pc98_midi_set_rate(m->midi, rate);
 }
 
@@ -3478,6 +3516,7 @@ void pc98_render_audio(PC98 *m, s16 *out, unsigned frames){
     memset(out, 0, (size_t)frames * 4u);
     if(m->sound_enabled){
         pc98_opna_render(&m->opna, out, frames);
+        pc98_pcm86_render(&m->pcm86, out, frames);
     }
     pc98_midi_render(m->midi, out, frames);
 }

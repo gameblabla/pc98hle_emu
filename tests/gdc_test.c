@@ -21,6 +21,13 @@ enum {
     SSG_PORT_A = 0x0E,
     FM_JUMPER_MASK = 0xC0,
     FM_JUMPER_INT5 = 0xC0,
+    CHILD_TICKS_SEG = 0x9000,
+    CHILD_TEST_FRAMES = 4,
+    PCM86_ID_PORT = 0xA460,
+    BOARD_ID_MASK = 0xF0,
+    BOARD_ID_86 = 0x40,
+    OPNA_EXTEND = 0x01,
+    OPNA_BANK1_STATUS = 0x18C,
     DOS_INT = 0x21,
     DOS_GET_LISTS = 0x52,
     DOS_SET_PSP = 0x50,
@@ -675,6 +682,56 @@ static int test_pit_irq(void){
     return failed;
 }
 
+/* A TSR installer runs to completion inside EXEC, yet PMD's waittest
+   counts IRQ 0 ticks across a busy loop and spins forever on none.
+   CHILD.COM (child_pit.asm) does the same and stores its count at
+   9000:0000; the parent only EXECs it. */
+static const u8 child_pit_program[] = {
+    0xfa, 0x31, 0xc0, 0x8e, 0xc0, 0x26, 0xc7, 0x06, 0x20, 0x00, 0x3f, 0x01,
+    0x26, 0x8c, 0x0e, 0x22, 0x00, 0xb0, 0x36, 0xe6, 0x77, 0xb0, 0x00, 0xe6,
+    0x71, 0xb0, 0x10, 0xe6, 0x71, 0xe4, 0x02, 0x24, 0xfe, 0xe6, 0x02, 0xfb,
+    0xba, 0x14, 0x00, 0xe2, 0xfe, 0x4a, 0x75, 0xfb, 0xfa, 0xb8, 0x00, 0x90,
+    0x8e, 0xc0, 0x2e, 0xa1, 0x4b, 0x01, 0x26, 0xa3, 0x00, 0x00, 0xb8, 0x00,
+    0x4c, 0xcd, 0x21, 0x2e, 0xff, 0x06, 0x4b, 0x01, 0x50, 0xb0, 0x20, 0xe6,
+    0x00, 0x58, 0xcf, 0x00, 0x00,
+};
+
+static const u8 exec_child_program[] = {
+    0x8c, 0xc8, 0x8e, 0xd8, 0x8e, 0xc0, 0x8c, 0x0e, 0x27, 0x01, 0xba, 0x17,
+    0x01, 0xbb, 0x23, 0x01, 0xb8, 0x00, 0x4b, 0xcd, 0x21, 0xeb, 0xfe, 0x43,
+    0x48, 0x49, 0x4c, 0x44, 0x2e, 0x43, 0x4f, 0x4d, 0x00, 0x00, 0x0d, 0x00,
+    0x00, 0x21, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00,
+};
+
+static int test_child_pit_irq(void){
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    m->hdi_mounted = 1;
+    int ready = add_disk_file(&m->hdi, "CHILD.COM", child_pit_program,
+                              sizeof(child_pit_program)) &&
+        pc98_load_program_bytes(m, "PARENT.COM", exec_child_program,
+                                sizeof(exec_child_program));
+    for(unsigned f = 0; ready && f < CHILD_TEST_FRAMES; f++){
+        pc98_run_frame(m, PIT_TEST_FRAME_CYCLES);
+    }
+
+    u32 at = (u32)CHILD_TICKS_SEG << 4;
+    unsigned ticks = m->mem[at] | ((unsigned)m->mem[at + 1] << 8);
+    int failed = !ready || ticks == 0;
+    if(failed){
+        fprintf(stderr, "DOS child saw %u IRQ 0 ticks\n", ticks);
+    }
+    hdi_unmount(&m->hdi);
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
 /* The 86 board reports its interrupt jumper in SSG port A, bits 6-7.
    It must name INT5, the line the board's IRQ is raised on. */
 static int test_fm_int_jumper(void){
@@ -694,11 +751,46 @@ static int test_fm_int_jumper(void){
     return failed;
 }
 
+/* PMD86 looks for the board's ID at A460h before it drives the OPNA. */
+static int test_pcm86_board_id(void){
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+    u8 id = (u8)pc98_port_read(PCM86_ID_PORT, 1);
+    int failed = (id & BOARD_ID_MASK) != BOARD_ID_86 || !(id & OPNA_EXTEND);
+    if(failed){
+        fprintf(stderr, "A460h reads %02X, not an 86 board in OPNA mode\n", id);
+    }
+
+    /* PMD86 turns OPNA mode off and expects bank 1 to vanish: that is how
+       it tells 188h from 288h. */
+    pc98_port_write(PCM86_ID_PORT, BOARD_ID_86, 1);
+    u8 masked = (u8)pc98_port_read(OPNA_BANK1_STATUS, 1);
+    pc98_port_write(PCM86_ID_PORT, BOARD_ID_86 | OPNA_EXTEND, 1);
+    u8 unmasked = (u8)pc98_port_read(OPNA_BANK1_STATUS, 1);
+    if(masked != 0xFF || unmasked == 0xFF){
+        fprintf(stderr, "OPNA bank 1 reads %02X masked, %02X unmasked\n",
+                masked, unmasked);
+        failed = 1;
+    }
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
 int main(void){
     if(test_pit_irq()){
         return 1;
     }
     if(test_fm_int_jumper()){
+        return 1;
+    }
+    if(test_child_pit_irq()){
+        return 1;
+    }
+    if(test_pcm86_board_id()){
         return 1;
     }
     if(test_hblank_pulses()){

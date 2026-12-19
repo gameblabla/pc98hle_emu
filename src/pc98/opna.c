@@ -22,6 +22,10 @@
 #define TIMER_CTRL_RESET_A  0x10u
 #define TIMER_CTRL_RESET_B  0x20u
 
+/* Register FFh reads the chip ID: 01h on a YM2608. */
+#define OPNA_REG_CHIP_ID     0xFFu
+#define OPNA_CHIP_ID_YM2608  0x01u
+
 #define OPNA_TIMER_A_US   18.0
 #define OPNA_TIMER_B_US  288.0
 
@@ -174,6 +178,9 @@ u8 pc98_opna_read(PC98Opna *o, unsigned part, int is_data, u64 cycle){
            Drivers (NAX/MUAP98 among them) hook the vector this names, so it
            must name INT5, the IRQ 12 that pc98_try_deliver_fm_irq raises. */
         return 0xFFu;
+    }
+    if(!(part & 1u) && o->addr[0] == OPNA_REG_CHIP_ID){
+        return OPNA_CHIP_ID_YM2608;
     }
     return o->reg[part & 1u][o->addr[part & 1u]];
 }

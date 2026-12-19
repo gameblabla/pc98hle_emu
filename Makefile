@@ -16,7 +16,8 @@ HOST_SRCS_NOEMU = src/host/media.c src/host/dbg.c src/host/json.c
 HOST_SRCS = src/host/media.c src/host/dbg.c src/host/json.c src/host/session.c src/host/mcp.c
 OPNA_SRCS = src/pc98/opna.c src/np2/sound/opngenc.c src/np2/sound/opngeng.c src/np2/sound/adpcmc.c src/np2/sound/adpcmg.c src/np2/sound/rhythm.c
 MIDI_SRCS = src/pc98/midi.c
-SRCS = src/main.c src/pc98/pc98.c $(OPNA_SRCS) $(MIDI_SRCS) src/pc98/text.c src/pc98/cgrom.c src/pc98/hdi.c src/pc98/zx0.c src/pc98/render.c src/pc98/input.c src/cpu/i386.c src/cpu/fpu.c src/cpu/native_x86.c $(SDL_STUB_SRCS)
+PCM86_SRCS = src/pc98/pcm86.c
+SRCS = src/main.c src/pc98/pc98.c $(OPNA_SRCS) $(PCM86_SRCS) $(MIDI_SRCS) src/pc98/text.c src/pc98/cgrom.c src/pc98/hdi.c src/pc98/zx0.c src/pc98/render.c src/pc98/input.c src/cpu/i386.c src/cpu/fpu.c src/cpu/native_x86.c $(SDL_STUB_SRCS)
 OBJS = $(SRCS:.c=.o)
 DEPS = $(OBJS:.o=.d)
 TARGET = pc98_hle
@@ -30,6 +31,7 @@ MIDI_TEST_TARGET = tests/midi_test
 FONT_TEST_TARGET = tests/font_test
 DBG_TEST_TARGET = tests/dbg_test
 HDI_TEST_TARGET = tests/hdi_test
+PCM86_TEST_TARGET = tests/pcm86_test
 all: $(TARGET) $(HEADLESS_TARGET)
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LIBS)
@@ -39,10 +41,10 @@ $(HEADLESS_TARGET): $(sort $(HEADLESS_SRCS))
 headless: $(HEADLESS_TARGET)
 
 clean:
-	rm -f $(OBJS) $(DEPS) $(TARGET) $(HEADLESS_TARGET) $(TEST_TARGET) $(NATIVE_TEST_TARGET) $(GDC_TEST_TARGET) $(OPNA_TEST_TARGET) $(MIDI_TEST_TARGET) $(FONT_TEST_TARGET) $(DBG_TEST_TARGET) $(HDI_TEST_TARGET)
+	rm -f $(OBJS) $(DEPS) $(TARGET) $(HEADLESS_TARGET) $(TEST_TARGET) $(NATIVE_TEST_TARGET) $(GDC_TEST_TARGET) $(OPNA_TEST_TARGET) $(MIDI_TEST_TARGET) $(FONT_TEST_TARGET) $(DBG_TEST_TARGET) $(HDI_TEST_TARGET) $(PCM86_TEST_TARGET)
 run: $(TARGET)
 	./$(TARGET)
-test: $(TEST_TARGET) $(NATIVE_TEST_TARGET) $(GDC_TEST_TARGET) $(OPNA_TEST_TARGET) $(MIDI_TEST_TARGET) $(FONT_TEST_TARGET) $(DBG_TEST_TARGET) $(HDI_TEST_TARGET)
+test: $(TEST_TARGET) $(NATIVE_TEST_TARGET) $(GDC_TEST_TARGET) $(OPNA_TEST_TARGET) $(MIDI_TEST_TARGET) $(FONT_TEST_TARGET) $(DBG_TEST_TARGET) $(HDI_TEST_TARGET) $(PCM86_TEST_TARGET)
 	./$(TEST_TARGET)
 	./$(NATIVE_TEST_TARGET)
 	./$(GDC_TEST_TARGET)
@@ -51,6 +53,9 @@ test: $(TEST_TARGET) $(NATIVE_TEST_TARGET) $(GDC_TEST_TARGET) $(OPNA_TEST_TARGET
 	./$(FONT_TEST_TARGET)
 	./$(DBG_TEST_TARGET)
 	./$(HDI_TEST_TARGET)
+	./$(PCM86_TEST_TARGET)
+$(PCM86_TEST_TARGET): tests/pcm86_test.c $(PCM86_SRCS)
+	$(CC) $(CFLAGS) -o $@ $^ -lm
 $(HDI_TEST_TARGET): tests/hdi_test.c src/pc98/hdi.c
 	$(CC) $(CFLAGS) -o $@ $^
 $(TEST_TARGET): tests/render_test.c src/pc98/render.c src/pc98/text.c src/pc98/cgrom.c src/host/sdl_stub.c

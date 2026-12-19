@@ -10,6 +10,7 @@
 #include "pc98/hdi.h"
 #include "pc98/text.h"
 #include "pc98/opna.h"
+#include "pc98/pcm86.h"
 #include "pc98/midi.h"
 
 /* 32 MiB flat address space.  The original PC-98 real-mode games only touch
@@ -58,6 +59,7 @@ typedef struct {
     /* PC-9801-86 sound board.  cpu_hz lets the OPNA convert its master-clock
        timer periods into the emulator's CPU cycle base. */
     PC98Opna opna;
+    PC98Pcm86 pcm86;
     PC98Midi *midi;
     double cpu_hz;
     int sound_enabled;

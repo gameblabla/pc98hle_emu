@@ -179,7 +179,17 @@ static void test_rhythm(void){
           "OPNA rhythm playback is silent");
 }
 
+/* Register FFh holds the chip ID: 01h on a YM2608.  PMD86 reads it to
+   find the board. */
+static void test_chip_id(void){
+    PC98Opna o;
+    pc98_opna_reset(&o);
+    pc98_opna_write(&o, 0, 0, 0xFF, 0);
+    check(pc98_opna_read(&o, 0, 1, 0) == 0x01, "YM2608 ID missing");
+}
+
 int main(void){
+    test_chip_id();
     test_timers();
     test_fm_tone();
     test_fnum_latch();
