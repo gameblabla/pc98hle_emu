@@ -23,10 +23,10 @@ static void test_timers(void){
     /* Pick a CPU clock equal to the OPNA's so a cycle is a master clock. */
     pc98_opna_set_clocks(&o, PC98_OPNA_CLOCK, 44100);
 
-    /* Timer B, NB = 0xC0: 288us * (256 - 192) = 147456 cycles. */
+    /* Timer B, NB = 0xC0: 2304 clocks * (256 - 192) = 147456 cycles. */
     write_reg(&o, 0, 0x26, 0xC0, 0);
     write_reg(&o, 0, 0x27, 0x0A, 0);      /* load B, enable B */
-    check(pc98_opna_run_timers(&o, 147000) == 0, "timer B fires early");
+    check(pc98_opna_run_timers(&o, 147455) == 0, "timer B fires early");
     check(pc98_opna_run_timers(&o, 147456) != 0, "timer B did not fire");
     check((pc98_opna_read(&o, 0, 0, 147456) & 0x02u) != 0, "timer B flag missing");
 
@@ -36,9 +36,9 @@ static void test_timers(void){
     write_reg(&o, 0, 0x27, 0x2A, 147456);
     check((pc98_opna_read(&o, 0, 0, 147456) & 0x02u) == 0, "timer B flag not reset");
 
-    /* Timer A, NA = 0: 18us * 1024 = 147456 cycles. */
+    /* Timer A, NA = 0: 144 clocks * 1024 = 147456 cycles. */
     write_reg(&o, 0, 0x27, 0x05, 100000);  /* load A, enable A */
-    check(pc98_opna_run_timers(&o, 100000 + 147000) == 0, "timer A fires early");
+    check(pc98_opna_run_timers(&o, 100000 + 147455) == 0, "timer A fires early");
     check(pc98_opna_run_timers(&o, 100000 + 147456) != 0, "timer A did not fire");
 
     /* Clearing the load bit stops the timer. */
@@ -250,7 +250,23 @@ static void test_chip_id(void){
     check(pc98_opna_read(&o, 0, 1, 0) == 0x01, "YM2608 ID missing");
 }
 
+static void test_ssg_envelope(void){
+    PC98Opna o;
+    s32 buf[512] = {0};
+    pc98_opna_reset(&o);
+    write_reg(&o, 0, 10, 16, 0);
+    write_reg(&o, 0, 11, 32, 0);
+    write_reg(&o, 0, 13, 0, 0);
+    pc98_opna_mix(&o, buf, 256);
+    check(buf[0] > 0 && buf[160] > 0 && buf[160] < buf[0] && !buf[510],
+          "SSG envelope must decay to silence");
+    write_reg(&o, 0, 13, 0, 0);
+    pc98_opna_mix(&o, buf + 510, 1);
+    check(buf[510] > 0, "SSG envelope did not restart");
+}
+
 int main(void){
+    test_ssg_envelope();
     test_chip_id();
     test_timers();
     test_fm_tone();
@@ -259,6 +275,15 @@ int main(void){
     test_fnum_latch();
     test_adpcm();
     test_rhythm();
+    if(getenv("PC98_RHYTHM_ROM") && *getenv("PC98_RHYTHM_ROM")){
+        PC98Opna o;
+        s32 buf[2] = {0};
+        pc98_opna_reset(&o);
+        write_reg(&o, 0, 0x18, 0x9F, 0);
+        write_reg(&o, 0, 0x10, 1, 0);
+        pc98_opna_mix(&o, buf, 1);
+        check(buf[0] == -32 && !buf[1], "wrong YM2608 ROM bass drum attack");
+    }
     if(failures){ fprintf(stderr,"%d opna check(s) failed\n", failures); return 1; }
     printf("opna_test: ok\n");
     return 0;

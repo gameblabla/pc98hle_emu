@@ -54,6 +54,10 @@ typedef struct PC98Opna {
     u32 ssg_noise_counter;
     u32 ssg_noise_shift;
     u8  ssg_noise_level;
+    u64 envelope_counter;
+    u8 envelope_step;
+    u8 envelope_attack;
+    u8 envelope_running;
 
     unsigned sample_rate;
 } PC98Opna;

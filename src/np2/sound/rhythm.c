@@ -2,6 +2,8 @@
  * Built-in generated waves replace NP2Kai's external 2608_*.wav files. */
 #include <compiler.h>
 #include <math.h>
+#include <stdlib.h>
+#include <stdio.h>
 #include <sound/rhythm.h>
 
 enum {
@@ -75,6 +77,48 @@ static void build_voice(UINT voice, UINT rate, UINT ms)
     }
 }
 
+/* YM2608 ADPCM-A, high nibble first, wrapping 12-bit accumulator. */
+static int load_rom(UINT rate)
+{
+    static const unsigned offsets[] = {0, 0x1c0, 0x440, 0x1b80, 0x1d00, 0x1f80, 0x2000};
+    static const int steps[] = {
+        16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,
+        107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,
+        449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552
+    };
+    static const int adjust[] = {-1,-1,-1,-1,2,5,7,9};
+    unsigned char rom[8192];
+    const char *path = getenv("PC98_RHYTHM_ROM");
+    if(!path || !*path) return 0;
+
+    FILE *file = fopen(path, "rb");
+    if(!file) return 0;
+    int valid = fread(rom, 1, sizeof rom, file) == sizeof rom && fgetc(file) == EOF;
+    fclose(file);
+    if(!valid) return 0;
+
+    for(UINT v = 0; v < NP2_RHYTHM_VOICES; v++){
+        double hz = 7987200.0 / 144 / (v < 4 ? 3 : 6);
+        int acc = 0, step = 0;
+        UINT pos = 0;
+        for(UINT i = offsets[v]*2; i < offsets[v+1]*2; i++){
+            int n = (rom[i/2] >> ((i & 1) ? 0 : 4)) & 15;
+            int delta = (2 * (n & 7) + 1) * steps[step] / 8;
+            acc = (acc + ((n & 8) ? -delta : delta)) & 4095;
+            step += adjust[n & 7];
+            if(step < 0) step = 0;
+            if(step > 48) step = 48;
+
+            double end = (i + 1 - offsets[v]*2) * (double)rate / hz;
+            while(pos < end && pos < RHYTHM_MAX_FRAMES){
+                rhythm_pcm[v][pos++] = (acc >= 2048 ? acc - 4096 : acc) * 16;
+            }
+        }
+        rhythm_len[v] = pos;
+    }
+    return 1;
+}
+
 void rhythm_initialize(UINT rate)
 {
     static const UINT lengths_ms[NP2_RHYTHM_VOICES] = {
@@ -84,6 +128,7 @@ void rhythm_initialize(UINT rate)
     for(UINT i = 0; i < RHYTHM_LEVELS; i++){
         rhythm_gain[i] = (UINT)(32768.0 * pow(2.0, (double)i * -3.0 / 40.0));
     }
+    if(load_rom(rate)) return;
     for(UINT voice = 0; voice < NP2_RHYTHM_VOICES; voice++){
         build_voice(voice, rate, lengths_ms[voice]);
     }

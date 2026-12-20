@@ -3,13 +3,7 @@
 #include <stdlib.h>
 
 /* ---- timers ---------------------------------------------------------
-   This follows NP2/DOSBox-X's fmtimer.c, which is the reference the game's
-   pacing is judged against.  Timer A expires 18us*(1024-NA) after it is
-   loaded and timer B 288us*(256-NB); the YM2608 counts both in FM sample
-   periods, fM/(6*24) = 55.47kHz on the -86's 7.987200MHz clock, so one
-   timer-A step is 144 master clocks (18.03us) and a timer-B step sixteen of
-   those.  This file previously used half those periods, which ran FMP3's
-   song clock at twice NP2's rate.
+   Count master clocks. Rounding each step to microseconds speeds up PMD.
 
    Register 27h loads, enables and resets the two flags.  An overflow with
    its enable bit set raises the flag and requests IRQ 12 (fmport_a/_b), and
@@ -27,20 +21,20 @@
 #define OPNA_REG_CHIP_ID     0xFFu
 #define OPNA_CHIP_ID_YM2608  0x01u
 
-#define OPNA_TIMER_A_US   18.0
-#define OPNA_TIMER_B_US  288.0
+#define OPNA_TIMER_A_CLOCKS 144u
+#define OPNA_TIMER_B_CLOCKS (16u * OPNA_TIMER_A_CLOCKS)
 
-static u64 opna_timer_cycles(const PC98Opna *o, double us, unsigned steps){
-    double cycles = us * (double)steps * o->cpu_hz / 1000000.0;
-    return cycles < 1.0 ? 1u : (u64)cycles;
+static u64 opna_timer_cycles(const PC98Opna *o, unsigned clocks, unsigned steps){
+    double cycles = clocks * (double)steps * o->cpu_hz / PC98_OPNA_CLOCK;
+    return cycles < 1.0 ? 1u : (u64)(cycles + 0.5);
 }
 
 static u64 opna_timer_a_cycles(const PC98Opna *o){
-    return opna_timer_cycles(o, OPNA_TIMER_A_US, 1024u - (o->timer_a_count & 0x3FFu));
+    return opna_timer_cycles(o, OPNA_TIMER_A_CLOCKS, 1024u - (o->timer_a_count & 0x3FFu));
 }
 
 static u64 opna_timer_b_cycles(const PC98Opna *o){
-    return opna_timer_cycles(o, OPNA_TIMER_B_US, 256u - o->timer_b_count);
+    return opna_timer_cycles(o, OPNA_TIMER_B_CLOCKS, 256u - o->timer_b_count);
 }
 
 int pc98_opna_irq_asserted(const PC98Opna *o){
@@ -131,6 +125,12 @@ void pc98_opna_write(PC98Opna *o, unsigned part, int is_data, u8 value, u64 cycl
                 o->ssg[a>>1].period = (u16)((o->ssg[a>>1].period & 0xF00u) | value); return;
             case 0x01: case 0x03: case 0x05:
                 o->ssg[a>>1].period = (u16)((o->ssg[a>>1].period & 0x0FFu) | ((u16)(value & 0x0Fu) << 8)); return;
+            case 0x0D:
+                o->envelope_counter = 0;
+                o->envelope_step = 31;
+                o->envelope_attack = (value & 4u) ? 31 : 0;
+                o->envelope_running = 1;
+                return;
             case 0x06: o->ssg_noise_period = value & 0x1Fu; return;
             case 0x07: o->ssg_mixer = value; return;
             case 0x08: case 0x09: case 0x0A:
@@ -217,6 +217,36 @@ void pc98_opna_set_clocks(PC98Opna *o, double cpu_hz, unsigned sample_rate){
 
 /* ---- rendering ------------------------------------------------------ */
 
+/* One 32-step envelope shared by all three SSG channels. */
+static void advance_envelope(PC98Opna *o, u32 ticks, u32 rate){
+    if(!o->envelope_running) return;
+
+    const u8 *reg = o->reg[0];
+    unsigned period = reg[11] | (reg[12] << 8);
+    u64 interval = (u64)(period ? period : 1) * rate;
+    enum { CONTINUE = 8, ALTERNATE = 2, HOLD = 1 };
+    u8 shape = reg[13];
+    o->envelope_counter += ticks;
+    while(o->envelope_counter >= interval){
+        o->envelope_counter -= interval;
+        if(o->envelope_step){
+            o->envelope_step--;
+            continue;
+        }
+        if(!(shape & CONTINUE)){
+            o->envelope_attack = 0;
+            o->envelope_running = 0;
+            break;
+        }
+        if(shape & ALTERNATE) o->envelope_attack ^= 31;
+        if(shape & HOLD){
+            o->envelope_running = 0;
+            break;
+        }
+        o->envelope_step = 31;
+    }
+}
+
 static s32 opna_ssg_sample(PC98Opna *o, u32 heard){
     static const u16 ssg_vol[16] = {
         0, 40, 60, 86, 124, 186, 264, 440, 518, 840, 1196, 1526, 2016, 2602, 3300, 4096
@@ -238,9 +268,10 @@ static s32 opna_ssg_sample(PC98Opna *o, u32 heard){
         if(!((heard >> i) & 1u)){
             continue;
         }
-        if(level) mix += ssg_vol[s->volume & 0x0Fu];
-        else mix -= ssg_vol[s->volume & 0x0Fu];
+        unsigned vol = s->envelope_mode ? (o->envelope_step ^ o->envelope_attack) >> 1 : s->volume;
+        mix += level ? ssg_vol[vol] : -ssg_vol[vol];
     }
+    advance_envelope(o, ticks, rate);
     u32 np = (o->ssg_noise_period ? o->ssg_noise_period * 2u : 2u) * rate;
     o->ssg_noise_counter += ticks;
     while(o->ssg_noise_counter >= np){
