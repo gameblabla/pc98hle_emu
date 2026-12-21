@@ -1,8 +1,8 @@
 #ifndef PC98_OPNA_H
 #define PC98_OPNA_H
 #include "types.h"
+#include "pc98/fm.h"
 #include <sound/adpcm.h>
-#include <sound/opngen.h>
 #include <sound/rhythm.h>
 
 /* YM2608 (OPNA) as fitted to the PC-9801-86 sound board.
@@ -45,7 +45,7 @@ typedef struct PC98Opna {
     int timer_b_running;
     double cpu_hz;
 
-    _OPNGEN fm;
+    PC98Fm *fm;          /* kept across resets */
     _ADPCM adpcm;
     NP2Rhythm rhythm;
     PC98OpnaSsg ssg[PC98_OPNA_SSG_CH];
@@ -54,6 +54,8 @@ typedef struct PC98Opna {
     u32 ssg_noise_counter;
     u32 ssg_noise_shift;
     u8  ssg_noise_level;
+    u32 ssg_clock;       /* fractions of an SSG clock due, * sample_rate */
+    s32 ssg_mean;
     u64 envelope_counter;
     u8 envelope_step;
     u8 envelope_attack;
@@ -62,7 +64,9 @@ typedef struct PC98Opna {
     unsigned sample_rate;
 } PC98Opna;
 
+/* `o` must be zeroed before its first reset. */
 void pc98_opna_reset(PC98Opna *o);
+void pc98_opna_destroy(PC98Opna *o);
 void pc98_opna_set_clocks(PC98Opna *o, double cpu_hz, unsigned sample_rate);
 void pc98_opna_write(PC98Opna *o, unsigned part, int is_data, u8 value, u64 cycle);
 u8   pc98_opna_read(PC98Opna *o, unsigned part, int is_data, u64 cycle);

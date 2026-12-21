@@ -18,7 +18,7 @@ static void write_reg(PC98Opna *o, unsigned part, u8 addr, u8 value, u64 cycle){
 }
 
 static void test_timers(void){
-    PC98Opna o;
+    PC98Opna o = {0};
     pc98_opna_reset(&o);
     /* Pick a CPU clock equal to the OPNA's so a cycle is a master clock. */
     pc98_opna_set_clocks(&o, PC98_OPNA_CLOCK, 44100);
@@ -48,7 +48,7 @@ static void test_timers(void){
 }
 
 static void test_fm_tone(void){
-    PC98Opna o;
+    PC98Opna o = {0};
     pc98_opna_reset(&o);
     pc98_opna_set_clocks(&o, 16000000.0, 44100);
 
@@ -94,7 +94,7 @@ static void test_fm_tone(void){
 static void test_fm_bank1_keyon(void){
     static const u8 codes[3] = { 4, 5, 6 };
     for(unsigned c = 0; c < 3; c++){
-        PC98Opna o;
+        PC98Opna o = {0};
         pc98_opna_reset(&o);
         pc98_opna_set_clocks(&o, 16000000.0, 44100);
 
@@ -128,7 +128,7 @@ static void test_fm_bank1_keyon(void){
    7.9872 MHz clock; at 44.1 kHz the tone counter must not lose the
    fraction of fM / 32 per sample (5.66 steps, not 5). */
 static void test_ssg_pitch(void){
-    PC98Opna o;
+    PC98Opna o = {0};
     pc98_opna_reset(&o);
     pc98_opna_set_clocks(&o, 16000000.0, 44100);
     write_reg(&o, 0, 0x00, 284 & 0xFF, 0);
@@ -167,8 +167,8 @@ static void setup_latch_tone(PC98Opna *o){
 }
 
 static void test_fnum_latch(void){
-    PC98Opna base;
-    PC98Opna changed;
+    PC98Opna base = {0};
+    PC98Opna changed = {0};
     enum { TEST_FRAMES = 64 };
     s32 base_buf[TEST_FRAMES * 2] = {0};
     s32 changed_buf[TEST_FRAMES * 2] = {0};
@@ -199,7 +199,7 @@ static int sample_peak(const s32 *buf, unsigned frames){
 }
 
 static void test_adpcm(void){
-    PC98Opna o;
+    PC98Opna o = {0};
     enum { TEST_FRAMES = 2048 };
     s32 buf[TEST_FRAMES * 2];
     static const u8 data[] = {0x77, 0x77, 0x77, 0xFF};
@@ -226,7 +226,7 @@ static void test_adpcm(void){
 }
 
 static void test_rhythm(void){
-    PC98Opna o;
+    PC98Opna o = {0};
     enum { TEST_FRAMES = 2048 };
     s32 buf[TEST_FRAMES * 2];
 
@@ -244,14 +244,14 @@ static void test_rhythm(void){
 /* Register FFh holds the chip ID: 01h on a YM2608.  PMD86 reads it to
    find the board. */
 static void test_chip_id(void){
-    PC98Opna o;
+    PC98Opna o = {0};
     pc98_opna_reset(&o);
     pc98_opna_write(&o, 0, 0, 0xFF, 0);
     check(pc98_opna_read(&o, 0, 1, 0) == 0x01, "YM2608 ID missing");
 }
 
 static void test_ssg_envelope(void){
-    PC98Opna o;
+    PC98Opna o = {0};
     s32 buf[512] = {0};
     pc98_opna_reset(&o);
     write_reg(&o, 0, 10, 16, 0);
@@ -265,7 +265,92 @@ static void test_ssg_envelope(void){
     check(buf[510] > 0, "SSG envelope did not restart");
 }
 
+/* Peak of SSG tone A at a fixed volume. */
+static int ssg_peak(u8 volume){
+    enum { TEST_FRAMES = 2205 };
+    PC98Opna o = {0};
+    s32 buf[TEST_FRAMES * 2] = {0};
+
+    pc98_opna_reset(&o);
+    write_reg(&o, 0, 0x00, 0x00, 0);
+    write_reg(&o, 0, 0x01, 0x04, 0);          /* 122 Hz */
+    write_reg(&o, 0, 0x07, 0x3E, 0);          /* tone A only */
+    write_reg(&o, 0, 0x08, volume, 0);
+    pc98_opna_mix(&o, buf, TEST_FRAMES);
+
+    return sample_peak(buf, TEST_FRAMES);
+}
+
+/* Peak of one full-scale FM carrier: algorithm 7, slot 1 only. */
+static int fm_carrier_peak(void){
+    enum { TEST_FRAMES = 4410 };
+    PC98Opna o = {0};
+    s32 *buf = (s32 *)calloc(TEST_FRAMES * 2, sizeof(s32));
+
+    setup_latch_tone(&o);
+    for(unsigned slot = 1; slot < 4; slot++){
+        write_reg(&o, 0, (u8)(0x40 + slot * 4), 0x7F, 0);
+    }
+    pc98_opna_mix(&o, buf, TEST_FRAMES);
+    int peak = sample_peak(buf, TEST_FRAMES);
+    free(buf);
+
+    return peak;
+}
+
+/* On YM2608 boards an SSG square (0..V, here centred as +-V/2) spans
+   25% of a full FM carrier's peak, and the
+   SSG DAC falls 3 dB a step: volume 13 is half of volume 15. */
+static void test_ssg_level(void){
+    double ratio = 2.0 * ssg_peak(15) / fm_carrier_peak();
+    double step = (double)ssg_peak(13) / ssg_peak(15);
+    char what[80];
+
+    snprintf(what, sizeof what, "SSG is %.0f%% of FM, not 25%%", ratio * 100);
+    check(ratio > 0.23 && ratio < 0.27, what);
+    snprintf(what, sizeof what, "SSG volume 13 is %.2f of 15, not 0.50", step);
+    check(step > 0.48 && step < 0.52, what);
+}
+
+/* LFO vibrato (22h, B4h PMS) must bend an FM tone. */
+static void test_fm_lfo(void){
+    enum { TEST_FRAMES = 4410 };
+    PC98Opna o[2] = {0};
+    s32 buf[2][TEST_FRAMES * 2] = {0};
+
+    for(unsigned i = 0; i < 2; i++){
+        setup_latch_tone(&o[i]);
+        write_reg(&o[i], 0, 0x22, i ? 0x0F : 0x00, 0);
+        write_reg(&o[i], 0, 0xB4, 0xC7, 0);
+        pc98_opna_mix(&o[i], buf[i], TEST_FRAMES);
+    }
+    check(memcmp(buf[0], buf[1], sizeof(buf[0])) != 0, "FM LFO is ignored");
+}
+
+/* A key-off and key-on written back to back restart the attack: the CPU is
+   not slowed by the chip here, so both can land in one FM sample. */
+static void test_fm_retrigger(void){
+    enum { TEST_FRAMES = 4410, HEAD_FRAMES = 64 };
+    PC98Opna o = {0};
+    s32 buf[TEST_FRAMES * 2] = {0};
+
+    setup_latch_tone(&o);
+    for(unsigned slot = 0; slot < 4; slot++){
+        write_reg(&o, 0, (u8)(0x60 + slot * 4), 0x1F, 0);
+        write_reg(&o, 0, (u8)(0x80 + slot * 4), 0xFF, 0);
+    }
+    pc98_opna_mix(&o, buf, TEST_FRAMES);
+    memset(buf, 0, sizeof(buf));
+    write_reg(&o, 0, 0x28, 0x00, 0);
+    write_reg(&o, 0, 0x28, 0xF0, 0);
+    pc98_opna_mix(&o, buf, HEAD_FRAMES);
+    check(sample_peak(buf, HEAD_FRAMES) > 1000, "FM retrigger is lost");
+}
+
 int main(void){
+    test_ssg_level();
+    test_fm_lfo();
+    test_fm_retrigger();
     test_ssg_envelope();
     test_chip_id();
     test_timers();
@@ -276,7 +361,7 @@ int main(void){
     test_adpcm();
     test_rhythm();
     if(getenv("PC98_RHYTHM_ROM") && *getenv("PC98_RHYTHM_ROM")){
-        PC98Opna o;
+        PC98Opna o = {0};
         s32 buf[2] = {0};
         pc98_opna_reset(&o);
         write_reg(&o, 0, 0x18, 0x9F, 0);

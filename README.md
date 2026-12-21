@@ -19,8 +19,9 @@ Key additions since the title build include:
 - DOS startup through `CONFIG.SYS`, `COMMAND.COM`, and `AUTOEXEC.BAT`;
 - real COM TSR execution over a PC-9801-86 YM2608.
 
-The FM generator is a C-only port of NP2Kai's OPN core. Its BSD license is
-kept in `src/np2/LICENSE.txt`.
+The FM generator is Aaron Giles' ymfm (`src/ymfm`, BSD 3-clause, license in each
+file). The ADPCM comes from NP2Kai; its BSD license is kept in
+`src/np2/LICENSE.txt`.
 
 ## Options
 

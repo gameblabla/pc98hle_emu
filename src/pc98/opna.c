@@ -103,20 +103,8 @@ void pc98_opna_write(PC98Opna *o, unsigned part, int is_data, u8 value, u64 cycl
         case 0x26: o->timer_b_count = value; return;
         case 0x27:
             opna_write_timer_ctrl(o, value, cycle);
-            opngen_setextch(&o->fm, 2, value & 0xC0u);
+            pc98_fm_write(o->fm, part, a, value);
             return;
-        case 0x28: { /* key on/off: bits 7-4 slots, bits 2-0 channel */
-            unsigned channel = value & 0x07u;
-            if(channel == 3u || channel == 7u){
-                return;
-            }
-            if(channel >= 4u){
-                channel--;
-            }
-
-            opngen_keyon(&o->fm, channel, value);
-            return;
-        }
         default: break;
         }
         if(a < 0x10u){ /* SSG */
@@ -153,9 +141,7 @@ void pc98_opna_write(PC98Opna *o, unsigned part, int is_data, u8 value, u64 cycl
         return;
     }
 
-    if(a >= 0x30u && a < 0xC0u){
-        opngen_setreg(&o->fm, part ? 3u : 0u, a, value);
-    }
+    pc98_fm_write(o->fm, part, a, value);
 }
 
 u8 pc98_opna_read(PC98Opna *o, unsigned part, int is_data, u64 cycle){
@@ -186,20 +172,24 @@ u8 pc98_opna_read(PC98Opna *o, unsigned part, int is_data, u64 cycle){
 }
 
 void pc98_opna_reset(PC98Opna *o){
+    PC98Fm *fm = o->fm;
     memset(o, 0, sizeof(*o));
     o->cpu_hz = 16000000.0;
     o->sample_rate = 44100;
     o->ssg_mixer = 0x3F;
     o->ssg_noise_shift = 1;
-    opngen_initialize(o->sample_rate);
-    opngen_setvol(128u);
-    opngen_reset(&o->fm);
-    opngen_setcfg(&o->fm, 6u, OPN_STEREO | 0x3Fu);
+    o->fm = pc98_fm_reset(fm);
+    pc98_fm_set_rate(o->fm, o->sample_rate);
     adpcm_initialize(o->sample_rate);
     adpcm_setvol(128u);
     adpcm_reset(&o->adpcm);
     rhythm_initialize(o->sample_rate);
     rhythm_reset(&o->rhythm);
+}
+
+void pc98_opna_destroy(PC98Opna *o){
+    pc98_fm_free(o->fm);
+    o->fm = NULL;
 }
 
 void pc98_opna_set_clocks(PC98Opna *o, double cpu_hz, unsigned sample_rate){
@@ -209,7 +199,7 @@ void pc98_opna_set_clocks(PC98Opna *o, double cpu_hz, unsigned sample_rate){
     }
 
     o->sample_rate = sample_rate;
-    opngen_initialize(sample_rate);
+    pc98_fm_set_rate(o->fm, sample_rate);
     adpcm_initialize(sample_rate);
     adpcm_update(&o->adpcm);
     rhythm_initialize(sample_rate);
@@ -218,75 +208,101 @@ void pc98_opna_set_clocks(PC98Opna *o, double cpu_hz, unsigned sample_rate){
 /* ---- rendering ------------------------------------------------------ */
 
 /* One 32-step envelope shared by all three SSG channels. */
-static void advance_envelope(PC98Opna *o, u32 ticks, u32 rate){
+static void advance_envelope(PC98Opna *o){
     if(!o->envelope_running) return;
 
     const u8 *reg = o->reg[0];
     unsigned period = reg[11] | (reg[12] << 8);
-    u64 interval = (u64)(period ? period : 1) * rate;
+    unsigned interval = period ? period : 1;
     enum { CONTINUE = 8, ALTERNATE = 2, HOLD = 1 };
     u8 shape = reg[13];
-    o->envelope_counter += ticks;
-    while(o->envelope_counter >= interval){
-        o->envelope_counter -= interval;
-        if(o->envelope_step){
-            o->envelope_step--;
-            continue;
-        }
-        if(!(shape & CONTINUE)){
-            o->envelope_attack = 0;
-            o->envelope_running = 0;
-            break;
-        }
-        if(shape & ALTERNATE) o->envelope_attack ^= 31;
-        if(shape & HOLD){
-            o->envelope_running = 0;
-            break;
-        }
-        o->envelope_step = 31;
+    if(++o->envelope_counter < interval){
+        return;
     }
+    o->envelope_counter = 0;
+    if(o->envelope_step){
+        o->envelope_step--;
+        return;
+    }
+    if(!(shape & CONTINUE)){
+        o->envelope_attack = 0;
+        o->envelope_running = 0;
+        return;
+    }
+    if(shape & ALTERNATE) o->envelope_attack ^= 31;
+    if(shape & HOLD){
+        o->envelope_running = 0;
+        return;
+    }
+    o->envelope_step = 31;
 }
 
-static s32 opna_ssg_sample(PC98Opna *o, u32 heard){
-    static const u16 ssg_vol[16] = {
-        0, 40, 60, 86, 124, 186, 264, 440, 518, 840, 1196, 1526, 2016, 2602, 3300, 4096
+/* Amplitudes of the 32 DAC steps, as ymfm measured them (1.5 dB each);
+   fixed volume v is step 2v + 1.  The YM2608 boards mix the SSG, a unipolar
+   0..V, at 25% of a full FM carrier (18180, fm.cpp): +-2272 once centred. */
+enum { SSG_STEPS = 32, SSG_FULL = 2272, SSG_DAC_MAX = 16382 };
+
+static s32 ssg_amplitude(unsigned step){
+    static const u16 dac[SSG_STEPS] = {
+        0, 32, 78, 141, 178, 222, 262, 306, 369, 441, 509, 585, 701, 836, 965, 1112,
+        1334, 1595, 1853, 2146, 2576, 3081, 3576, 4135, 5000, 6006, 7023, 8155,
+        9963, 11976, 14132, SSG_DAC_MAX
     };
+    return (dac[step] * SSG_FULL + SSG_DAC_MAX / 2) / SSG_DAC_MAX;
+}
+
+/* One step of the SSG clock, fM / 32: a half wave lasts `period` of them. */
+static s32 ssg_tick(PC98Opna *o, u32 heard){
     s32 mix = 0;
-    /* The SSG clock is fM/32 (249600 Hz): a sample adds that many ticks,
-       a half wave lasts period * rate, so no fraction of a tick is lost
-       (5.66 ticks a sample at 44.1 kHz, not 5). */
-    const u32 ticks = (u32)(PC98_OPNA_CLOCK / 32.0);
-    const u32 rate = o->sample_rate ? o->sample_rate : 44100u;
-    for(unsigned i=0;i<PC98_OPNA_SSG_CH;i++){
-        PC98OpnaSsg *s=&o->ssg[i];
-        u32 half = (u32)(s->period ? s->period : 1u) * rate;
-        s->counter += ticks;
-        while(s->counter >= half){ s->counter -= half; s->level ^= 1u; }
-        int tone_off = (o->ssg_mixer >> i) & 1u;
-        int noise_off = (o->ssg_mixer >> (i+3)) & 1u;
-        int level = (tone_off ? 1 : s->level) & (noise_off ? 1 : o->ssg_noise_level);
+
+    for(unsigned i = 0; i < PC98_OPNA_SSG_CH; i++){
+        PC98OpnaSsg *s = &o->ssg[i];
+        if(++s->counter >= (s->period ? s->period : 1u)){
+            s->counter = 0;
+            s->level ^= 1u;
+        }
         if(!((heard >> i) & 1u)){
             continue;
         }
-        unsigned vol = s->envelope_mode ? (o->envelope_step ^ o->envelope_attack) >> 1 : s->volume;
-        mix += level ? ssg_vol[vol] : -ssg_vol[vol];
+
+        int tone_off = (o->ssg_mixer >> i) & 1u;
+        int noise_off = (o->ssg_mixer >> (i + 3)) & 1u;
+        int level = (tone_off | s->level) & (noise_off | o->ssg_noise_level);
+        unsigned fixed = s->volume ? s->volume * 2u + 1u : 0u;
+        s32 amp = ssg_amplitude(s->envelope_mode ? o->envelope_step ^ o->envelope_attack : fixed);
+        mix += level ? amp : -amp;
     }
-    advance_envelope(o, ticks, rate);
-    u32 np = (o->ssg_noise_period ? o->ssg_noise_period * 2u : 2u) * rate;
-    o->ssg_noise_counter += ticks;
-    while(o->ssg_noise_counter >= np){
-        o->ssg_noise_counter -= np;
-        u32 bit = ((o->ssg_noise_shift >> 0) ^ (o->ssg_noise_shift >> 3)) & 1u;
+    advance_envelope(o);
+
+    if(++o->ssg_noise_counter >= (o->ssg_noise_period ? o->ssg_noise_period * 2u : 2u)){
+        o->ssg_noise_counter = 0;
+        u32 bit = (o->ssg_noise_shift ^ (o->ssg_noise_shift >> 3)) & 1u;
         o->ssg_noise_shift = (o->ssg_noise_shift >> 1) | (bit << 16);
         o->ssg_noise_level = (u8)(o->ssg_noise_shift & 1u);
     }
     return mix;
 }
 
+/* The mean of the 5 or 6 SSG clocks in one 44.1 kHz sample: taking only the
+   last one would fold the square wave's upper harmonics back as false tones. */
+static s32 opna_ssg_sample(PC98Opna *o, u32 heard){
+    s32 sum = 0;
+    s32 count = 0;
+
+    o->ssg_clock += (u32)(PC98_OPNA_CLOCK / 32.0);
+    while(o->ssg_clock >= o->sample_rate){
+        o->ssg_clock -= o->sample_rate;
+        sum += ssg_tick(o, heard);
+        count++;
+    }
+    if(count){
+        o->ssg_mean = sum / count;
+    }
+    return o->ssg_mean;
+}
+
 /* PC98_SOUND_SOLO=SOURCE: only one source is heard, to record it alone:
    fm0..fm5, ssg0..ssg2, rhythm, adpcm, pcm86 (pc98_sound_solo). */
-extern UINT opngen_solo_mask;
-
 static u32 sound_solo(void){
     static const char *const names[SOUND_SOLO_SOURCES] = {
         "fm0", "fm1", "fm2", "fm3", "fm4", "fm5", "ssg0", "ssg1", "ssg2", "rhythm", "adpcm", "pcm86"
@@ -307,7 +323,6 @@ static u32 sound_solo(void){
             mask = 1u << i;
         }
     }
-    opngen_solo_mask = mask & 0x3Fu;
     return mask;
 }
 
@@ -317,7 +332,7 @@ int pc98_sound_heard(unsigned source){
 
 void pc98_opna_mix(PC98Opna *o, s32 *mix, unsigned frames){
     u32 heard = sound_solo();
-    opngen_getpcm(&o->fm, mix, frames);
+    pc98_fm_mix(o->fm, mix, frames, heard);
     if(heard & (1u << SOUND_SOLO_ADPCM)){
         adpcm_getpcm(&o->adpcm, mix, frames);
     }

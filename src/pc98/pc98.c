@@ -1488,6 +1488,7 @@ int pc98_init(PC98 *m, int scale){
 }
 
 void pc98_destroy(PC98 *m){
+    pc98_opna_destroy(&m->opna);
     pc98_midi_destroy(m->midi);
     pc98_cgrom_shutdown();
 #ifndef USE_LOCAL_SDL_STUB
@@ -3919,7 +3920,7 @@ void pc98_set_audio_rate(PC98 *m, unsigned rate){
 
 /* 86 board line out.  FM and PCM meet in an analog mixer that does not
    clip, so they are summed in 32 bits and clamped once.  One full FM
-   carrier is already ~57% of 16-bit scale here (NP2 opngen, volume 128);
+   carrier is already ~55% of 16-bit scale here (FM_GAIN in fm.cpp);
    the 6 dB of headroom lets two loud FM channels plus PCM through, as in
    Virgin Angel's BGM (unclamped peak ~59000).
 
