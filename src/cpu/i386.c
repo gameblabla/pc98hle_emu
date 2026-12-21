@@ -781,6 +781,18 @@ static inline u32 seg_base_for(CPUState* cpu, u16 sel) {
     return cpu->desc[(sel >> 3) & 0x1FFFu].base;
 }
 
+/* Relative branch.  Real mode IP wraps within CS: "jmp +B285h" at 0103h
+   lands at B388h, whichever way the signed displacement points. */
+static inline void branch_rel(CPUState* cpu, i32 rel) {
+    if (!cpu->real_mode) {
+        cpu->regs.eip += (u32)rel;
+        return;
+    }
+
+    u32 base = ((u32)cpu->regs.cs) << 4;
+    cpu->regs.eip = base + ((cpu->regs.eip - base + (u32)rel) & 0xFFFFu);
+}
+
 void i386_reset(CPUState* cpu) {
     cpu->regs.eip = 0;
     cpu->halted = false;
@@ -1738,20 +1750,20 @@ static void execute_instruction(CPUState* cpu) {
 
         /* CALL */
         case 0xE8: {
-            if (operand_size_16) { i16 rel = (i16)read16(cpu, cpu->regs.eip); cpu->regs.eip += 2; push16(cpu, (u16)(cpu->regs.eip - (((u32)cpu->regs.cs)<<4))); cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFF; }
-            else { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; push32(cpu, cpu->regs.eip); cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; }
+            if (operand_size_16) { i16 rel = (i16)read16(cpu, cpu->regs.eip); cpu->regs.eip += 2; push16(cpu, (u16)(cpu->regs.eip - (((u32)cpu->regs.cs)<<4))); branch_rel(cpu, rel); }
+            else { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; push32(cpu, cpu->regs.eip); branch_rel(cpu, rel); }
             break;
         }
 
         /* JMP */
         case 0xE9: {
-            if (operand_size_16) { i16 rel = (i16)read16(cpu, cpu->regs.eip); cpu->regs.eip += 2; cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFF; }
-            else { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; }
+            if (operand_size_16) { i16 rel = (i16)read16(cpu, cpu->regs.eip); cpu->regs.eip += 2; branch_rel(cpu, rel); }
+            else { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; branch_rel(cpu, rel); }
             break;
         }
         case 0xEB: {
             i8 rel = (i8)read8(cpu, cpu->regs.eip++);
-            cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF;
+            branch_rel(cpu, rel);
             break;
         }
         case 0xEA: { /* JMP ptr16:16 / ptr16:32 */
@@ -1768,7 +1780,7 @@ static void execute_instruction(CPUState* cpu) {
             i8 rel = (i8)read8(cpu, cpu->regs.eip++);
             u32 count = address_size_16 ? (cpu->regs.ecx & 0xffffu) : cpu->regs.ecx;
             if (count == 0)
-                cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFFu;
+                branch_rel(cpu, rel);
             break;
         }
         
@@ -3074,7 +3086,7 @@ static void execute_instruction(CPUState* cpu) {
                 cpu->regs.ecx = (cpu->regs.ecx & 0xffff0000u) | count;
             } else count = --cpu->regs.ecx;
             if (count != 0 && !GET_ZF(cpu))
-                cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFFu;
+                branch_rel(cpu, rel);
             break;
         }
         case 0xE1: {  /* LOOPE/LOOPZ */
@@ -3085,7 +3097,7 @@ static void execute_instruction(CPUState* cpu) {
                 cpu->regs.ecx = (cpu->regs.ecx & 0xffff0000u) | count;
             } else count = --cpu->regs.ecx;
             if (count != 0 && GET_ZF(cpu))
-                cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFFu;
+                branch_rel(cpu, rel);
             break;
         }
         case 0xE2: {  /* LOOP */
@@ -3096,27 +3108,27 @@ static void execute_instruction(CPUState* cpu) {
                 cpu->regs.ecx = (cpu->regs.ecx & 0xffff0000u) | count;
             } else count = --cpu->regs.ecx;
             if (count != 0)
-                cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFFu;
+                branch_rel(cpu, rel);
             break;
         }
         
         /* Conditional jumps (short) */
-        case 0x70: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (GET_OF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; }  /* JO */
-        case 0x71: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (!GET_OF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JNO */
-        case 0x72: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (GET_CF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; }  /* JB */
-        case 0x73: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (!GET_CF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JNB */
-        case 0x74: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (GET_ZF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; }  /* JZ */
-        case 0x75: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (!GET_ZF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JNZ */
-        case 0x76: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (GET_CF(cpu) || GET_ZF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JBE */
-        case 0x77: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (!GET_CF(cpu) && !GET_ZF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JA */
-        case 0x78: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (GET_SF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; }  /* JS */
-        case 0x79: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (!GET_SF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JNS */
-        case 0x7A: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (GET_PF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; }  /* JP */
-        case 0x7B: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (!GET_PF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JNP */
-        case 0x7C: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (GET_SF(cpu) != GET_OF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JL */
-        case 0x7D: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (GET_SF(cpu) == GET_OF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JGE */
-        case 0x7E: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (GET_ZF(cpu) || GET_SF(cpu) != GET_OF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JLE */
-        case 0x7F: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (!GET_ZF(cpu) && GET_SF(cpu) == GET_OF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JG */
+        case 0x70: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (GET_OF(cpu)) branch_rel(cpu, rel); break; }  /* JO */
+        case 0x71: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (!GET_OF(cpu)) branch_rel(cpu, rel); break; } /* JNO */
+        case 0x72: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (GET_CF(cpu)) branch_rel(cpu, rel); break; }  /* JB */
+        case 0x73: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (!GET_CF(cpu)) branch_rel(cpu, rel); break; } /* JNB */
+        case 0x74: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (GET_ZF(cpu)) branch_rel(cpu, rel); break; }  /* JZ */
+        case 0x75: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (!GET_ZF(cpu)) branch_rel(cpu, rel); break; } /* JNZ */
+        case 0x76: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (GET_CF(cpu) || GET_ZF(cpu)) branch_rel(cpu, rel); break; } /* JBE */
+        case 0x77: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (!GET_CF(cpu) && !GET_ZF(cpu)) branch_rel(cpu, rel); break; } /* JA */
+        case 0x78: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (GET_SF(cpu)) branch_rel(cpu, rel); break; }  /* JS */
+        case 0x79: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (!GET_SF(cpu)) branch_rel(cpu, rel); break; } /* JNS */
+        case 0x7A: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (GET_PF(cpu)) branch_rel(cpu, rel); break; }  /* JP */
+        case 0x7B: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (!GET_PF(cpu)) branch_rel(cpu, rel); break; } /* JNP */
+        case 0x7C: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (GET_SF(cpu) != GET_OF(cpu)) branch_rel(cpu, rel); break; } /* JL */
+        case 0x7D: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (GET_SF(cpu) == GET_OF(cpu)) branch_rel(cpu, rel); break; } /* JGE */
+        case 0x7E: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (GET_ZF(cpu) || GET_SF(cpu) != GET_OF(cpu)) branch_rel(cpu, rel); break; } /* JLE */
+        case 0x7F: { i8 rel = (i8)read8(cpu, cpu->regs.eip++); if (!GET_ZF(cpu) && GET_SF(cpu) == GET_OF(cpu)) branch_rel(cpu, rel); break; } /* JG */
         
         /* INC/DEC r/m32, CALL/JMP/PUSH */
         case 0xFF: {
@@ -4102,20 +4114,20 @@ static void execute_instruction(CPUState* cpu) {
                     break;
                 }
                 /* Conditional jumps (long) */
-                case 0x84: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_ZF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; }  /* JZ */
-                case 0x85: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (!GET_ZF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JNZ */
-                case 0x8C: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_SF(cpu) != GET_OF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JL */
-                case 0x8D: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_SF(cpu) == GET_OF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JGE */
-                case 0x8E: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_ZF(cpu) || GET_SF(cpu) != GET_OF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JLE */
-                case 0x8F: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (!GET_ZF(cpu) && GET_SF(cpu) == GET_OF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JG */
-                case 0x80: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_OF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; }  /* JO */
-                case 0x81: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (!GET_OF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JNO */
-                case 0x82: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_CF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; }  /* JB/JC */
-                case 0x83: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (!GET_CF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JNB/JAE */
-                case 0x86: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_CF(cpu) || GET_ZF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JBE */
-                case 0x87: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (!GET_CF(cpu) && !GET_ZF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JA */
-                case 0x88: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_SF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JS */
-                case 0x89: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (!GET_SF(cpu)) cpu->regs.eip = (cpu->regs.eip + rel) & 0xFFFFFFFF; break; } /* JNS */
+                case 0x84: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_ZF(cpu)) branch_rel(cpu, rel); break; }  /* JZ */
+                case 0x85: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (!GET_ZF(cpu)) branch_rel(cpu, rel); break; } /* JNZ */
+                case 0x8C: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_SF(cpu) != GET_OF(cpu)) branch_rel(cpu, rel); break; } /* JL */
+                case 0x8D: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_SF(cpu) == GET_OF(cpu)) branch_rel(cpu, rel); break; } /* JGE */
+                case 0x8E: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_ZF(cpu) || GET_SF(cpu) != GET_OF(cpu)) branch_rel(cpu, rel); break; } /* JLE */
+                case 0x8F: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (!GET_ZF(cpu) && GET_SF(cpu) == GET_OF(cpu)) branch_rel(cpu, rel); break; } /* JG */
+                case 0x80: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_OF(cpu)) branch_rel(cpu, rel); break; }  /* JO */
+                case 0x81: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (!GET_OF(cpu)) branch_rel(cpu, rel); break; } /* JNO */
+                case 0x82: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_CF(cpu)) branch_rel(cpu, rel); break; }  /* JB/JC */
+                case 0x83: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (!GET_CF(cpu)) branch_rel(cpu, rel); break; } /* JNB/JAE */
+                case 0x86: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_CF(cpu) || GET_ZF(cpu)) branch_rel(cpu, rel); break; } /* JBE */
+                case 0x87: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (!GET_CF(cpu) && !GET_ZF(cpu)) branch_rel(cpu, rel); break; } /* JA */
+                case 0x88: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_SF(cpu)) branch_rel(cpu, rel); break; } /* JS */
+                case 0x89: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (!GET_SF(cpu)) branch_rel(cpu, rel); break; } /* JNS */
                 
                 /* SETcc r/m8 */
                 case 0x90: case 0x91: case 0x92: case 0x93:

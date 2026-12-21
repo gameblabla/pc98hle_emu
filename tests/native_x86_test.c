@@ -249,7 +249,36 @@ static int test_shl8_imm_disp(void){
     return failed;
 }
 
+/* Real mode IP wraps within CS: "jmp +B285h" at 0100h:0100h goes to
+   0100h:B388h, not 4D78h below the instruction. */
+enum { WRAP_CS = 0x0100, WRAP_IP = 0x0100, WRAP_TARGET = 0xB388 };
+
+static int test_branch_wrap(unsigned char opcode, const char *name){
+    unsigned char memory[TEST_MEM_SIZE] = { 0 };
+    CPUState cpu;
+    u32 base = (u32)WRAP_CS << 4;
+    memory[base + WRAP_IP] = opcode;
+    memory[base + WRAP_IP + 1] = 0x85;
+    memory[base + WRAP_IP + 2] = 0xB2;
+    i386_init(&cpu, memory, sizeof(memory));
+    cpu.regs.cs = WRAP_CS;
+    cpu.regs.eip = base + WRAP_IP;
+    cpu.regs.esp = TEST_STACK;
+
+    i386_step(&cpu);
+
+    int failed = cpu.regs.eip != base + WRAP_TARGET;
+    if(failed){
+        fprintf(stderr, "%s rel16 left CS: eip=%05X\n", name, (unsigned)cpu.regs.eip);
+    }
+
+    return failed;
+}
+
 int main(void){
+    if(test_branch_wrap(0xE9, "JMP") || test_branch_wrap(0xE8, "CALL")){
+        return 1;
+    }
     if(test_cmc()){
         return 1;
     }
