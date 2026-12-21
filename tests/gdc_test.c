@@ -1062,7 +1062,157 @@ static int test_opna_midframe_keyon(void){
     return failed;
 }
 
+/* CHDIR to a missing directory fails with "path not found" and keeps the
+   current one: a batch file may try "CD \\GAME" from inside another folder. */
+static int test_dos_chdir(void){
+    enum { DOS_CHDIR = 0x3B, PATH_NOT_FOUND = 3 };
+    static const struct { const char *path; int found; const char *cwd; } steps[] = {
+        { "\\NS", 1, "\\NS" },
+        { "\\MELODY\\NS", 0, "\\NS" },
+        { "SUB", 1, "\\NS\\SUB" },
+        { "..", 1, "\\NS" },
+        { "\\NS\\GAME.COM", 0, "\\NS" },
+        { "\\", 1, "\\" },
+    };
+    static const u8 data[] = { 0xCD, 0x20 };
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    m->hdi_mounted = 1;
+    int failed = !add_disk_file(&m->hdi, "NS\\GAME.COM", data, sizeof(data)) ||
+        !add_disk_file(&m->hdi, "NS\\SUB\\DATA.BIN", data, sizeof(data));
+    for(unsigned i = 0; !failed && i < sizeof(steps) / sizeof(steps[0]); i++){
+        strcpy((char *)m->mem + ((u32)TEST_CALLER_SEG << 4), steps[i].path);
+        m->cpu.regs.ds = TEST_CALLER_SEG;
+        m->cpu.regs.edx = 0;
+        m->cpu.regs.eax = DOS_CHDIR << 8;
+        pc98_interrupt(&m->cpu, DOS_INT);
+
+        int found = !(m->cpu.regs.eflags & 1u);
+        int code_ok = found || (m->cpu.regs.eax & 0xFFFFu) == PATH_NOT_FOUND;
+        failed = found != steps[i].found || !code_ok || strcmp(m->cwd, steps[i].cwd) != 0;
+        if(failed){
+            fprintf(stderr, "CHDIR %s: found=%d cwd=%s\n", steps[i].path, found, m->cwd);
+        }
+    }
+
+    hdi_unmount(&m->hdi);
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
+/* AH=59h explains the last failure, as COMMAND.COM asks after a failed CD.
+   AH=5Dh (network print control) is refused without halting the guest. */
+static int test_dos_extended_error(void){
+    enum { DOS_CHDIR = 0x3B, DOS_EXT_ERROR = 0x59, DOS_NET_CONTROL = 0x5D, PATH_NOT_FOUND = 3 };
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    m->hdi_mounted = 1;
+    strcpy((char *)m->mem + ((u32)TEST_CALLER_SEG << 4), "\\NONE");
+    m->cpu.regs.ds = TEST_CALLER_SEG;
+    m->cpu.regs.edx = 0;
+    m->cpu.regs.eax = DOS_CHDIR << 8;
+    pc98_interrupt(&m->cpu, DOS_INT);
+    m->cpu.regs.eax = DOS_EXT_ERROR << 8;
+    pc98_interrupt(&m->cpu, DOS_INT);
+    int failed = m->cpu.halted || (m->cpu.regs.eax & 0xFFFFu) != PATH_NOT_FOUND;
+
+    m->cpu.regs.eax = DOS_NET_CONTROL << 8 | 9;
+    pc98_interrupt(&m->cpu, DOS_INT);
+    failed |= m->cpu.halted || !(m->cpu.regs.eflags & 1u);
+    if(failed){
+        fprintf(stderr, "INT 21h AH=59h/5Dh failed\n");
+    }
+
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
+/* A program that shrinks its own block after allocating another one gives
+   the paragraphs back.  COMMAND.COM keeps 13Ch this way and games then
+   find their 600 KB. */
+static int test_dos_shrink_after_alloc(void){
+    enum { DOS_ALLOC = 0x48, BIG = 0x0D7D, SMALL = 0x013C, ENV = 0x000C, ALL = 0xFFFF };
+    static const u8 program[] = { 0xEB, 0xFE };
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1) ||
+       !pc98_load_program_bytes(m, "SHELL.COM", program, sizeof(program))){
+        free(m);
+        return 1;
+    }
+
+    static const u16 calls[][2] = { { DOS_RESIZE_BLOCK, BIG }, { DOS_ALLOC, ENV },
+                                    { DOS_RESIZE_BLOCK, SMALL }, { DOS_ALLOC, ENV } };
+    for(unsigned i = 0; i < sizeof(calls) / sizeof(calls[0]); i++){
+        m->cpu.regs.es = m->psp_seg;
+        m->cpu.regs.eax = (u32)calls[i][0] << 8;
+        m->cpu.regs.ebx = calls[i][1];
+        pc98_interrupt(&m->cpu, DOS_INT);
+    }
+    int failed = (m->cpu.regs.eax & 0xFFFFu) != m->psp_seg + SMALL + 1u;
+    if(failed){
+        fprintf(stderr, "shrinking the program block freed nothing\n");
+    }
+
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
+/* The DOS console draws a Shift-JIS pair as one two-cell kanji, stored in
+   text VRAM as (JIS high - 20h, JIS low) in both cells.  Half-width kana
+   stay single-cell, and a kanji never straddles the right margin. */
+static int test_console_sjis(void){
+    enum { CODE = 0xA0000, ROW = 160, LAST_COL = 79 };
+    /* "A", SJIS 8Ch BEh (JIS 3840h), kana B1h, "B" */
+    static const u8 text[] = { 'A', 0x8C, 0xBE, 0xB1, 'B' };
+    static const u8 expected[] = { 'A', 0x00, 0x18, 0x40, 0x18, 0x40, 0xB1, 0x00, 'B', 0x00 };
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    for(unsigned i = 0; i < sizeof(text); i++){
+        pc98_text_putc(m, text[i]);
+    }
+    int failed = memcmp(m->mem + CODE, expected, sizeof(expected)) != 0;
+
+    m->cursor_x = LAST_COL;
+    pc98_text_putc(m, 0x8C);
+    pc98_text_putc(m, 0xBE);
+    failed |= memcmp(m->mem + CODE + ROW, expected + 2, 4) != 0;
+    if(failed){
+        fprintf(stderr, "console did not draw Shift-JIS as kanji\n");
+    }
+
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
 int main(void){
+    if(test_dos_chdir()){
+        return 1;
+    }
+    if(test_dos_extended_error()){
+        return 1;
+    }
+    if(test_dos_shrink_after_alloc()){
+        return 1;
+    }
+    if(test_console_sjis()){
+        return 1;
+    }
     if(test_opna_midframe_keyon()){
         return 1;
     }

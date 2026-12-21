@@ -112,6 +112,13 @@ enum {
     DOS_EXIT_TSR = 3,
     PC98_DOS_VERSION_620 = 0x1406,
     PC98_DOS_CODEPAGE_SJIS = 932,
+    PC98_DOS_INT = 0x21,
+    PC98_FLAG_CARRY = 0x01,
+    PC98_DOS_ERR_FUNCTION = 1,
+    PC98_DOS_ERR_PATH = 3,
+    PC98_DOS_CLASS_NOT_FOUND = 8,
+    PC98_DOS_ACTION_USER = 3,       /* ask the user for other input */
+    PC98_DOS_LOCUS_DISK = 2,
     PC98_EXTMEM_COPY = 0x90,
     PC98_EXTMEM_SRC_OFF = 0x12,
     PC98_EXTMEM_SRC_HIGH_OFF = 0x17,
@@ -281,6 +288,18 @@ static int pc98_dos_mem_alloc(PC98 *m, u16 requested, u16 *seg_out, u16 *max_out
     }
     if(max_out) *max_out = pc98_dos_mem_largest_free(m);
     return 0;
+}
+
+/* The program block below the heap shrank to end at start: the gap up to
+   the first heap block becomes free. */
+static void dos_mem_release_below(PC98 *m, u16 start){
+    if(!m->dos_mem_block_count || start >= m->dos_mem_blocks[0].seg){
+        return;
+    }
+    u16 paras = (u16)(m->dos_mem_blocks[0].seg - start);
+    if(pc98_dos_mem_insert_block(m, 0, start, paras, 0)){
+        pc98_dos_mem_coalesce(m);
+    }
 }
 
 static int pc98_dos_mem_free(PC98 *m, u16 seg){
@@ -1660,6 +1679,93 @@ void pc98_load_builtin_text_demo(PC98 *m){
     memset(m->mem,0,PC98_MEM_SIZE); memcpy(m->mem+phys(m->load_seg,0x100),prog,sizeof(prog)); setup_com_regs(m);
 }
 
+enum {
+    SJIS_TRAIL_MIN = 0x40,
+    SJIS_TRAIL_DEL = 0x7F,
+    SJIS_TRAIL_MAX = 0xFC,
+    JIS_HALF_ROW_FIRST = 0x29,  /* rows 29h..2Bh are 8 dots wide */
+    JIS_HALF_ROW_LAST = 0x2B,
+};
+
+static int sjis_is_lead(u8 ch){
+    return (ch >= 0x81 && ch <= 0x9F) || (ch >= 0xE0 && ch <= 0xFC);
+}
+
+static int sjis_is_trail(u8 ch){
+    return ch >= SJIS_TRAIL_MIN && ch <= SJIS_TRAIL_MAX && ch != SJIS_TRAIL_DEL;
+}
+
+/* 8Ch BEh -> 3840h.  Each lead byte covers two 94-character JIS rows. */
+static u16 sjis_to_jis(u8 lead, u8 trail){
+    unsigned row = (lead < 0xA0 ? lead - 0x81u : lead - 0xC1u) * 2u + 0x21u;
+    if(trail >= 0x9F){
+        return (u16)((row + 1u) << 8 | (trail - 0x7Eu));
+    }
+    return (u16)(row << 8 | (trail - (trail >= 0x80 ? 0x20u : 0x1Fu)));
+}
+
+static void con_scroll(PC98 *m){
+    if(m->cursor_y>=PC98_TEXT_ROWS){ memmove(m->text_ch[0],m->text_ch[1],(PC98_TEXT_ROWS-1)*PC98_TEXT_COLS); memset(m->text_ch[PC98_TEXT_ROWS-1],' ',PC98_TEXT_COLS); if(m->mem){ memmove(m->mem+0xA0000, m->mem+0xA0000 + PC98_TEXT_COLS*2, (PC98_TEXT_ROWS-1)*PC98_TEXT_COLS*2); memset(m->mem+0xA0000 + (PC98_TEXT_ROWS-1)*PC98_TEXT_COLS*2, 0, PC98_TEXT_COLS*2); memmove(m->mem+0xA2000, m->mem+0xA2000 + PC98_TEXT_COLS*2, (PC98_TEXT_ROWS-1)*PC98_TEXT_COLS*2); memset(m->mem+0xA2000 + (PC98_TEXT_ROWS-1)*PC98_TEXT_COLS*2, 0, PC98_TEXT_COLS*2); } m->cursor_y=PC98_TEXT_ROWS-1; }
+}
+
+/* Writes one cell at the cursor; code is the text VRAM word. */
+static void con_put_cell(PC98 *m, u16 code, u8 ch){
+    if(m->cursor_y < PC98_TEXT_ROWS){
+        m->text_ch[m->cursor_y][m->cursor_x] = ch;
+        m->text_attr[m->cursor_y][m->cursor_x] = PC98_TEXT_ATTR_NORMAL;
+
+        u32 cell = (u32)(m->cursor_y * PC98_TEXT_COLS + m->cursor_x) * 2u;
+        m->mem[0xA0000u + cell] = (u8)code;
+        m->mem[0xA0001u + cell] = (u8)(code >> 8);
+        m->mem[0xA2000u + cell] = PC98_TEXT_ATTR_NORMAL;
+        m->mem[0xA2001u + cell] = 0;
+    }
+    m->cursor_x++;
+}
+
+/* Moves to the next line when fewer than cells columns are left. */
+static void con_reserve(PC98 *m, int cells){
+    if(m->cursor_x + cells <= PC98_TEXT_COLS){
+        return;
+    }
+    m->cursor_x = 0;
+    m->cursor_y++;
+    con_scroll(m);
+}
+
+static void con_put_kanji(PC98 *m, u8 lead, u8 trail){
+    u16 jis = sjis_to_jis(lead, trail);
+    u8 row = (u8)(jis >> 8);
+    u16 code = (u16)(jis << 8 | (u8)(row - 0x20u));
+    if(row >= JIS_HALF_ROW_FIRST && row <= JIS_HALF_ROW_LAST){
+        con_reserve(m, 1);
+        con_put_cell(m, code, trail);
+        return;
+    }
+
+    con_reserve(m, 2);
+    con_put_cell(m, code, lead);
+    con_put_cell(m, code, trail);
+}
+
+/* Shift-JIS arrives a byte at a time: a lead byte waits for its trail. */
+static void con_put_byte(PC98 *m, u8 ch){
+    u8 lead = m->sjis_lead;
+    m->sjis_lead = 0;
+    if(lead && sjis_is_trail(ch)){
+        con_put_kanji(m, lead, ch);
+        return;
+    }
+    if(m->dos_codepage == PC98_DOS_CODEPAGE_SJIS && sjis_is_lead(ch)){
+        m->sjis_lead = ch;
+        return;
+    }
+
+    u8 shown = ch ? ch : ' ';
+    con_reserve(m, 1);
+    con_put_cell(m, shown, shown);
+}
+
 void pc98_text_putc(PC98 *m, unsigned char ch){
     if(m->esc_state){
         if(m->esc_state == 1){
@@ -1681,13 +1787,58 @@ void pc98_text_putc(PC98 *m, unsigned char ch){
         }
         m->esc_state = 0;
     }
+    if(ch<0x20){ m->sjis_lead=0; }
     if(ch==0x1b){ m->esc_state=1; return; }
     if(ch=='\r'){ m->cursor_x=0; return; }
     if(ch=='\n'){ m->cursor_y++; m->cursor_x=0; }
     else if(ch=='\b'){ if(m->cursor_x>0) m->cursor_x--; }
     else if(ch == '\f'){ pc98_clear_text_layer(m); }
-    else { if(m->cursor_x>=PC98_TEXT_COLS){m->cursor_x=0;m->cursor_y++;} if(m->cursor_y<PC98_TEXT_ROWS){m->text_ch[m->cursor_y][m->cursor_x]=ch?ch:0x20;m->text_attr[m->cursor_y][m->cursor_x]=PC98_TEXT_ATTR_NORMAL; if(m->mem){ u32 a=0xA0000u + (u32)(m->cursor_y * PC98_TEXT_COLS + m->cursor_x) * 2u; m->mem[a]=ch?ch:' '; m->mem[a+1]=0; u32 aa=0xA2000u + (u32)(m->cursor_y * PC98_TEXT_COLS + m->cursor_x) * 2u; m->mem[aa]=PC98_TEXT_ATTR_NORMAL; m->mem[aa+1]=0; }} m->cursor_x++; }
-    if(m->cursor_y>=PC98_TEXT_ROWS){ memmove(m->text_ch[0],m->text_ch[1],(PC98_TEXT_ROWS-1)*PC98_TEXT_COLS); memset(m->text_ch[PC98_TEXT_ROWS-1],' ',PC98_TEXT_COLS); if(m->mem){ memmove(m->mem+0xA0000, m->mem+0xA0000 + PC98_TEXT_COLS*2, (PC98_TEXT_ROWS-1)*PC98_TEXT_COLS*2); memset(m->mem+0xA0000 + (PC98_TEXT_ROWS-1)*PC98_TEXT_COLS*2, 0, PC98_TEXT_COLS*2); memmove(m->mem+0xA2000, m->mem+0xA2000 + PC98_TEXT_COLS*2, (PC98_TEXT_ROWS-1)*PC98_TEXT_COLS*2); memset(m->mem+0xA2000 + (PC98_TEXT_ROWS-1)*PC98_TEXT_COLS*2, 0, PC98_TEXT_COLS*2); } m->cursor_y=PC98_TEXT_ROWS-1; }
+    else { con_put_byte(m,ch); }
+    con_scroll(m);
+}
+
+/* Resolves "." and ".." in place: "\\NS\\SUB\\.." becomes "\\NS". */
+static void path_resolve_dots(char *path){
+    char *root = path + (path[0] && path[1] == ':' ? 2 : 0);
+    char *out = root;
+    const char *in = root;
+    while(*in){
+        size_t sep = *in == '\\';
+        size_t len = sep + strcspn(in + sep, "\\");
+        const char *name = in + sep;
+        size_t name_len = len - sep;
+        in += len;
+        if(name_len == 1 && name[0] == '.'){
+            continue;
+        }
+        if(name_len == 2 && name[0] == '.' && name[1] == '.'){
+            while(out > root && *--out != '\\'){}
+            continue;
+        }
+
+        memmove(out, name - sep, len);
+        out += len;
+    }
+    if(out == root){
+        *out++ = '\\';
+    }
+    *out = 0;
+}
+
+/* CHDIR: only an existing directory becomes the current one. */
+static int dos_chdir(PC98 *m, char *path){
+    if(!path[0]){
+        return 1;
+    }
+    path_resolve_dots(path);
+    int found = (m->hdi_mounted && hdi_has_dir(&m->hdi, path)) ||
+        (m->hdib_mounted && hdi_has_dir(&m->hdib, path));
+    if(!found){
+        return 0;
+    }
+
+    snprintf(m->cwd, sizeof(m->cwd), "%s", path);
+    return 1;
 }
 
 static void dos_print_dollar(PC98 *m, u16 seg, u16 off){
@@ -2200,7 +2351,12 @@ BOOL pc98_interrupt(CPUState *cpu, u8 vector){
         pc98_bios_service(m,cpu,vector);
         return TRUE;
     }
-    return pc98_bios_service(m,cpu,vector);
+
+    BOOL handled = pc98_bios_service(m,cpu,vector);
+    if(vector == PC98_DOS_INT && (cpu->regs.eflags & PC98_FLAG_CARRY)){
+        m->dos_last_error = (u16)cpu->regs.eax;
+    }
+    return handled;
 }
 
 /* INT 18h AH=42h, after NP2kai on a 24 kHz CRT.  CH bits 7-6: 01 the
@@ -2336,7 +2492,17 @@ static BOOL pc98_bios_service(PC98 *m, CPUState *cpu, u8 vector){
             set_cf(cpu,0);
             return TRUE;
         }
-        case 0x3b: { char p[HDI_MAX_PATH]; dos_path_from_guest(m,p,sizeof(p),get_ds(cpu),get_dx(cpu)); if(p[0]) snprintf(m->cwd,sizeof(m->cwd),"%s",p); set_cf(cpu,0); return TRUE; }
+        case 0x3b: {
+            char p[HDI_MAX_PATH];
+            dos_path_from_guest(m,p,sizeof(p),get_ds(cpu),get_dx(cpu));
+            if(!dos_chdir(m,p)){
+                set_ax(cpu,PC98_DOS_ERR_PATH);
+                set_cf(cpu,1);
+                return TRUE;
+            }
+            set_cf(cpu,0);
+            return TRUE;
+        }
         case 0x47: { u32 dst=phys(get_ds(cpu),(u16)cpu->regs.esi); strncpy((char*)m->mem+dst,m->cwd,63); m->mem[dst+63]=0; set_cf(cpu,0); return TRUE; }
         case 0x50: m->dos_psp=get_bx(cpu); set_cf(cpu,0); return TRUE;
         case 0x51: cpu->regs.ebx=(cpu->regs.ebx&0xffff0000u)|m->dos_psp; set_cf(cpu,0); return TRUE;
@@ -2458,6 +2624,8 @@ static BOOL pc98_bios_service(PC98 *m, CPUState *cpu, u8 vector){
                 if(!tracked && m->dos_mem_block_count==1 &&
                    !m->dos_mem_blocks[0].used){
                     pc98_dos_mem_reset(m,(u16)(m->psp_seg+req+1u),m->dos_mem_top);
+                } else if(!tracked){
+                    dos_mem_release_below(m,(u16)(m->psp_seg+req+1u));
                 }
                 u32 psp = phys(m->psp_seg, PC98_PSP_NEXT_SEG_OFF);
                 u32 mcb = phys((u16)(m->psp_seg - 1), PC98_MCB_SIZE_OFF);
@@ -2531,6 +2699,16 @@ static BOOL pc98_bios_service(PC98 *m, CPUState *cpu, u8 vector){
             return pc98_terminate_program(m,cpu,al(cpu));
         }
         case 0x4c: return pc98_terminate_program(m,cpu,al(cpu));
+        case 0x59: /* extended error: AX code, BH class, BL action, CH locus */
+            set_ax(cpu,m->dos_last_error);
+            cpu->regs.ebx=(cpu->regs.ebx&0xffff0000u)|PC98_DOS_CLASS_NOT_FOUND<<8|PC98_DOS_ACTION_USER;
+            cpu->regs.ecx=(cpu->regs.ecx&0xffff00ffu)|PC98_DOS_LOCUS_DISK<<8;
+            set_cf(cpu,0);
+            return TRUE;
+        case 0x5d: /* network control: DOS without a network refuses it */
+            set_ax(cpu,PC98_DOS_ERR_FUNCTION);
+            set_cf(cpu,1);
+            return TRUE;
         default:
             fprintf(stderr,"DOS INT21h AH=%02X not implemented at %04X:%04X\n", ah(cpu), cpu->regs.cs,(u16)cpu->regs.eip);
             /* A resident driver being installed gets an error back so it can

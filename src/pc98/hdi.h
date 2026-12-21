@@ -43,6 +43,7 @@ typedef struct {
 int hdi_mount(HDI *h, const char *path);
 void hdi_unmount(HDI *h);
 HDIFile *hdi_find(HDI *h, const char *dos_path);
+int hdi_has_dir(HDI *h, const char *dos_path);
 int hdi_read_file(HDI *h, const HDIFile *f, u32 pos, u8 *dst, u32 len);
 int hdi_read_file_all(HDI *h, const HDIFile *f, u8 **out, u32 *out_len);
 HDIFile *hdi_create(HDI *h, const char *dos_path);

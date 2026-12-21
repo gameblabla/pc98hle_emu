@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <ctype.h>
 
 static u16 rd16(const u8*p){return (u16)(p[0]|(p[1]<<8));}
@@ -245,7 +246,7 @@ void hdi_unmount(HDI*h){
     memset(h,0,sizeof(*h));
 }
 
-enum { DOS_BASE_MAX = 8, DOS_EXT_MAX = 3 };
+enum { DOS_BASE_MAX = 8, DOS_EXT_MAX = 3, HDI_ATTR_DIR = 0x10 };
 
 /* DOS parses every path component into an 8.3 FCB name and silently drops
    what does not fit: "GAMEEXE.INI1" opens GAMEEXE.INI, "LONGFILENAME.TXT"
@@ -273,6 +274,39 @@ HDIFile*hdi_find(HDI*h,const char*dos_path){
     dos_canon(tmp,sizeof(tmp),p);
     for(int i=0;i<h->count;i++) if(name_eq(h->files[i].path,tmp)) return &h->files[i];
     return NULL;
+}
+
+/* A directory exists when the disk lists it or holds a file below it; the
+   root always does.  E.g. "NS\\GAME.COM" proves "\\NS". */
+int hdi_has_dir(HDI *h, const char *dos_path){
+    char dir[HDI_MAX_PATH];
+    const char *p=dos_path;
+    if(*p && p[1]==':'){
+        p+=2;
+    }
+    while(*p=='\\' || *p=='/'){
+        p++;
+    }
+    dos_canon(dir,sizeof(dir),p);
+
+    size_t len=strlen(dir);
+    if(len && dir[len-1]=='\\'){
+        dir[--len]=0;
+    }
+    if(!len){
+        return 1;
+    }
+
+    for(int i=0;i<h->count;i++){
+        const HDIFile *f=&h->files[i];
+        if(name_eq(f->path,dir)){
+            return (f->attr&HDI_ATTR_DIR)!=0;
+        }
+        if(strlen(f->path)>len && f->path[len]=='\\' && strncasecmp(f->path,dir,len)==0){
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* DOS wildcard match on the last path component ('?' one character, '*' any
