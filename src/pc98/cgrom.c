@@ -299,12 +299,34 @@ static int ank_graphic(unsigned ch, u8 out[32]) {
     return 0;
 }
 
+/* JIS rows 29h and 2Ah repeat the ANK set as two-byte half-width characters.
+   Returns the ANK code, or 0 when the code is not one of them. */
+#define HALF_ASCII_ROW     0x09u
+#define HALF_KATAKANA_ROW  0x0Au
+#define HALF_KATAKANA_LAST 0x5Fu
+#define ANK_KATAKANA_BIT   0x80u
+
+static unsigned half_width_ank(u16 code) {
+    unsigned row = code & 0xffu, cell = code >> 8;
+    if (cell < 0x21u || cell > 0x7eu) return 0;
+    if (row == HALF_ASCII_ROW) return cell;
+    if (row == HALF_KATAKANA_ROW && cell <= HALF_KATAKANA_LAST) {
+        return cell | ANK_KATAKANA_BIT;
+    }
+    return 0;
+}
+
 static void render_code(u16 code, u8 out[32]) {
     memset(out, 0, 32);
     if ((code & 0xff00u) == 0) {
         unsigned ch = code & 0xffu;
         if (ank_graphic(ch, out)) return;
         memcpy(out, ank16[ch], CELL_H);
+        return;
+    }
+    unsigned ank = half_width_ank(code);
+    if (ank) {
+        memcpy(out, ank16[ank], CELL_H);
         return;
     }
     if (!cg.ready || !cg.face) {
@@ -339,9 +361,18 @@ static void render_code(u16 code, u8 out[32]) {
     }
 }
 
+/* A kanji code is seven bits per byte; software sets bit 7 of the low byte in
+   the right-hand text cell.  ANK codes (high byte 0) use all eight bits. */
+#define KANJI_CODE_MASK 0x7f7fu
+
+static u16 glyph_code(u16 code) {
+    return (code & 0xff00u) ? (u16)(code & KANJI_CODE_MASK) : code;
+}
+
 u8 pc98_cgrom_read_byte(u16 code, u8 line, u8 right_half) {
     cg_init();
     if (!cg.glyphs || !cg.valid) return 0;
+    code = glyph_code(code);
     if (!cg.valid[code]) {
         render_code(code, cg.glyphs + (size_t)code * 32u);
         cg.valid[code] = 1;
@@ -352,6 +383,7 @@ u8 pc98_cgrom_read_byte(u16 code, u8 line, u8 right_half) {
 void pc98_cgrom_write_byte(u16 code, u8 line, u8 right_half, u8 value) {
     cg_init();
     if (!cg.glyphs || !cg.valid || !cg.writable) return;
+    code = glyph_code(code);
     /* NP2Kai permits writes only to the PC-98 gaiji rows 56h/57h. */
     if ((code & 0x007eu) != 0x0056u) return;
     if (!cg.valid[code]) {
