@@ -39,7 +39,7 @@ enum {
     DOS_CREATE_PSP = 0x26,
     DOS_FIND_FIRST = 0x4E,
     DOS_RESIZE_BLOCK = 0x4A,
-    DOS_FIRST_MCB_SEG = 0x0040,
+    DOS_FIRST_MCB_SEG = 0x0060,
     DOS_MEMORY_TOP = 0xA000,
     PSP_ENV_OFF = 0x2C,
     TEST_RESIDENT_TOP = 0x0A1D,
@@ -1244,7 +1244,41 @@ static int test_vsync_irq_mask(void){
     return 1;
 }
 
+/* A driver claims extended memory by clearing the BIOS size byte at 0:0401h.
+   Starting the next program must not give it back. */
+static int test_extmem_claim(void){
+    enum { BIOS_EXTMEM_SIZE = 0x0401 };
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    m->hdi_mounted = 1;
+    int ready = add_disk_file(&m->hdi, "CHILD.COM", child_pit_program,
+                              sizeof(child_pit_program)) &&
+        pc98_load_program_bytes(m, "PARENT.COM", exec_child_program,
+                                sizeof(exec_child_program));
+    unsigned before = m->mem[BIOS_EXTMEM_SIZE];
+    m->mem[BIOS_EXTMEM_SIZE] = 0;
+    for(unsigned f = 0; ready && f < CHILD_TEST_FRAMES; f++){
+        pc98_run_frame(m, PIT_TEST_FRAME_CYCLES);
+    }
+    unsigned after = m->mem[BIOS_EXTMEM_SIZE];
+
+    hdi_unmount(&m->hdi);
+    pc98_destroy(m);
+    free(m);
+    if(ready && before && !after) return 0;
+
+    fprintf(stderr, "extended memory: %u units, %u once claimed\n", before, after);
+    return 1;
+}
+
 int main(void){
+    if(test_extmem_claim()){
+        return 1;
+    }
     if(test_vsync_irq_mask()){
         return 1;
     }

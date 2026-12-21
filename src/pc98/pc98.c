@@ -88,12 +88,15 @@ enum {
     PC98_DOS_DBCS_OFF = 0x0220,
     PC98_DOS_CASE_OFF = 0x0230,
     PC98_DOS_COUNTRY_JAPAN = 81,
-    PC98_DOS_FIRST_MCB_SEG = 0x0040,
+    PC98_DOS_FIRST_MCB_SEG = 0x0060,
     PC98_DOS_SYSTEM_OWNER = 0x0008,
     PC98_PSP_NEXT_SEG_OFF = 0x0002,
     PC98_PSP_ENV_SEG_OFF = 0x002C,
     PC98_ENV_BYTES = 0x0100,
     PC98_ENV_PARAS = PC98_ENV_BYTES / 16,
+    /* Lowest PSP whose environment and two MCBs stay above the BIOS work
+       area at 0400h-05FFh. */
+    PC98_FIRST_PSP_SEG = 0x0060 + PC98_ENV_PARAS + 2,
     PC98_ENV_PATH_OFF = 0x0004,
     PC98_PIC_CRT_IRQ = 0x04,
     PC98_PIC_KEY_IRQ = 0x02,
@@ -232,6 +235,8 @@ enum {
     PIT_IRQ_VECTOR = 0x08,
     HALT_IDLE_CYCLES = 64,
     PIC_IRQ0_BIT = 0x01,
+    BIOS_EXTMEM_SIZE = 0x0401,                           /* 128 KiB units above 1 MiB */
+    EXTMEM_UNITS = 8,
     BIOS_FLAG_501 = 0x0501,
     BIOS_8MHZ_FAMILY = 0x80,
 };
@@ -1307,6 +1312,7 @@ static void install_default_interrupt_stubs(PC98*m){
         }
         u32 ivt=(u32)i*4u; m->mem[ivt]=m->int_vec_off[i]&255; m->mem[ivt+1]=m->int_vec_off[i]>>8; m->mem[ivt+2]=m->int_vec_seg[i]&255; m->mem[ivt+3]=m->int_vec_seg[i]>>8;
     }
+    m->mem[BIOS_EXTMEM_SIZE] = EXTMEM_UNITS;
 }
 
 static void retire_program_vectors(PC98 *m, u16 resident_top){
@@ -1646,7 +1652,7 @@ int pc98_load_mz_exe(PC98 *m, const char *path){
     pc98_reapply_gdc_clock(m);
     set_asset_dir(m,path);
     pc98_mount_host_dir_for_program(m,path);
-    m->psp_seg=0x0050; m->load_seg=(u16)(m->psp_seg+0x10);
+    m->psp_seg=PC98_FIRST_PSP_SEG; m->load_seg=(u16)(m->psp_seg+0x10);
     setup_psp_tail(m, NULL, path);
     u32 base=phys(m->load_seg,0);
     fseek(f,(long)header_size,SEEK_SET); size_t got=fread(m->mem+base,1,MIN(image_size,PC98_MEM_SIZE-base),f);
@@ -4079,7 +4085,7 @@ static u16 find_dos_version(PC98 *m, HDIFile *file){
 int pc98_load_program_bytes(PC98*m,const char*name,const u8*buf,u32 len){
     if(len<2 || !((buf[0]=='M'&&buf[1]=='Z')||
                   (buf[0]=='Z'&&buf[1]=='M'))){
-        if(!len || len>PC98_MEM_SIZE-phys(0x0050,0x0100)){
+        if(!len || len>PC98_MEM_SIZE-phys(PC98_FIRST_PSP_SEG,0x0100)){
             return 0;
         }
 
@@ -4089,7 +4095,7 @@ int pc98_load_program_bytes(PC98*m,const char*name,const u8*buf,u32 len){
         pc98_gdc_init(m);
         pc98_text_reset(&m->text);
         pc98_reapply_gdc_clock(m);
-        m->psp_seg=0x0050;
+        m->psp_seg=PC98_FIRST_PSP_SEG;
         m->dos_psp=m->psp_seg;
         m->load_seg=m->psp_seg;
         u16 program_end=(u16)(m->psp_seg+((len+0x010Fu)>>4)+1u);
@@ -4114,7 +4120,7 @@ int pc98_load_program_bytes(PC98*m,const char*name,const u8*buf,u32 len){
     u32 image_size=file_size-header_size;
     /* Resident drivers and the vectors they own survive a program load, the
        same way they survive a real DOS EXEC. */
-    u16 resident_top = m->resident_top > 0x0050u ? m->resident_top : 0u;
+    u16 resident_top = m->resident_top > PC98_FIRST_PSP_SEG ? m->resident_top : 0u;
     u32 resident_bytes = (u32)resident_top << 4;
     if(resident_bytes) memset(m->mem+resident_bytes, 0, PC98_MEM_SIZE-resident_bytes);
     else memset(m->mem,0,PC98_MEM_SIZE);
@@ -4144,7 +4150,7 @@ int pc98_load_program_bytes(PC98*m,const char*name,const u8*buf,u32 len){
     m->gdc_crtv_irq_pending = 0;
     m->pic_irr[0] &= (u8)~PC98_PIC_CRT_IRQ;
     memset(m->dos_handles,0,sizeof(m->dos_handles));
-    m->psp_seg = resident_top ? (u16)(resident_top + PC98_ENV_PARAS + 2) : 0x0060;
+    m->psp_seg = resident_top ? (u16)(resident_top + PC98_ENV_PARAS + 2) : PC98_FIRST_PSP_SEG;
     m->dos_psp=m->psp_seg;
     m->load_seg=(u16)(m->psp_seg+0x10);
     {   /* Keep the DOS heap above both the residents and this image. */
