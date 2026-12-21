@@ -97,6 +97,7 @@ enum {
     PC98_ENV_PATH_OFF = 0x0004,
     PC98_PIC_CRT_IRQ = 0x04,
     PC98_PIC_KEY_IRQ = 0x02,
+    PC98_PIC_VSYNC_IRQ = 0x04,
     PC98_PIC_MOUSE_IRQ = 0x20,
     PC98_PIC_CASCADE_IRQ = 0x80,
     PC98_INT_KEYBOARD_IRQ = 0x09,
@@ -3318,6 +3319,7 @@ static int pc98_raise_irq_vector(PC98 *m, u8 vec){
 
 static int pc98_try_deliver_crtv_irq(PC98 *m){
     if(!m->gdc_crtv_irq_pending) return 0;
+    if(m->pic_imr[0] & PC98_PIC_VSYNC_IRQ) return 0;
     if(!pc98_raise_irq_vector(m, 0x0A)) return 0;
     m->gdc_crtv_irq_pending = 0;
     return 1;

@@ -1200,7 +1200,54 @@ static int test_console_sjis(void){
     return failed;
 }
 
+/* IRQ 2 (vertical sync) stays pending while port 02h masks it. */
+static int test_vsync_irq_mask(void){
+    enum { VSYNC_VECTOR = 0x0A, IRQ2 = 0x04, IF_FLAG = 0x200, HANDLER = 0x0200, FRAMES = 2,
+           PIC_DATA_PORT = 0x02, VSYNC_ARM_PORT = 0x64, FRAME_BUDGET = 1000 };
+    /* handler: INC WORD [CS:0300h]; IRET */
+    static const u8 handler[] = { 0x2E, 0xFF, 0x06, 0x00, 0x03, 0xCF };
+    static const u8 idle[] = { 0xEB, 0xFE };
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    u32 base = (u32)TEST_CALLER_SEG << 4;
+    memcpy(m->mem + base, idle, sizeof(idle));
+    memcpy(m->mem + base + HANDLER, handler, sizeof(handler));
+    m->mem[VSYNC_VECTOR * 4u] = HANDLER & 0xffu;
+    m->mem[VSYNC_VECTOR * 4u + 1u] = HANDLER >> 8;
+    m->mem[VSYNC_VECTOR * 4u + 2u] = TEST_CALLER_SEG & 0xffu;
+    m->mem[VSYNC_VECTOR * 4u + 3u] = TEST_CALLER_SEG >> 8;
+    m->cpu.regs.cs = TEST_CALLER_SEG;
+    m->cpu.regs.eip = base;
+    m->cpu.regs.ss = TEST_CALLER_SEG;
+    m->cpu.regs.esp = 0x1000;
+    m->cpu.regs.eflags |= IF_FLAG;
+    m->cpu.halted = false;
+    m->running = 1;
+
+    pc98_port_write(PIC_DATA_PORT, IRQ2, 1);
+    pc98_port_write(VSYNC_ARM_PORT, 0, 1);
+    for(int i = 0; i < FRAMES; i++) pc98_run_frame(m, FRAME_BUDGET);
+    unsigned masked = m->mem[base + 0x300];
+    pc98_port_write(PIC_DATA_PORT, 0, 1);
+    pc98_run_frame(m, FRAME_BUDGET);
+    unsigned unmasked = m->mem[base + 0x300];
+
+    pc98_destroy(m);
+    free(m);
+    if(masked == 0 && unmasked == 1) return 0;
+
+    fprintf(stderr, "vsync IRQ: %u while masked, %u after\n", masked, unmasked);
+    return 1;
+}
+
 int main(void){
+    if(test_vsync_irq_mask()){
+        return 1;
+    }
     if(test_dos_chdir()){
         return 1;
     }
