@@ -732,6 +732,45 @@ static int test_child_pit_irq(void){
     return failed;
 }
 
+/* INT 18h AH=42h, CH bits 7-6: 10 the lower 200 lines, 01 the upper
+   (SAD 200 * 40 words), 11 all 400.  A half repeats each VRAM line on two
+   rasters (LR 2) and sets the 200-line flip-flop; CH bit 4 is the page. */
+static int test_graphics_area(void){
+    enum { CRT_INT = 0x18, AREA = 0x42, LOWER = 0x80, UPPER = 0x40, ALL = 0xC0,
+           PAGE1 = 0x10, UPPER_SAD = 200 * 40, LINE200 = 0x10 };
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    m->cpu.regs.eax = AREA << 8;
+    m->cpu.regs.ecx = (LOWER | PAGE1) << 8;
+    pc98_interrupt(&m->cpu, CRT_INT);
+    unsigned lower_sad = m->gdc_param_ram[0] | (m->gdc_param_ram[1] << 8);
+    int lower_ok = m->gdc_row_height == 2 && (m->gdc_mode1 & LINE200) &&
+        lower_sad == 0 && m->display_page == 1;
+
+    m->cpu.regs.ecx = UPPER << 8;
+    pc98_interrupt(&m->cpu, CRT_INT);
+    unsigned upper_sad = m->gdc_param_ram[0] | (m->gdc_param_ram[1] << 8);
+    int upper_ok = m->gdc_row_height == 2 && upper_sad == UPPER_SAD && m->display_page == 0;
+
+    m->cpu.regs.ecx = ALL << 8;
+    pc98_interrupt(&m->cpu, CRT_INT);
+    int all_ok = m->gdc_row_height == 1 && !(m->gdc_mode1 & LINE200) &&
+        (m->gdc_param_ram[0] | m->gdc_param_ram[1]) == 0;
+
+    int failed = !lower_ok || !upper_ok || !all_ok;
+    if(failed){
+        fprintf(stderr, "INT 18h AH=42h area: lower %d upper %d all %d\n", lower_ok, upper_ok, all_ok);
+    }
+
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
 /* INT 18h AH=16h fills text VRAM: DL every code, DH every attribute, up
    to the memory switches at A3FE2h.  DH=0 hides the whole text layer. */
 static int test_text_fill(void){
@@ -1078,6 +1117,10 @@ int main(void){
     }
 
     if(test_create_psp()){
+        return 1;
+    }
+
+    if(test_graphics_area()){
         return 1;
     }
 

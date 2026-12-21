@@ -2203,6 +2203,43 @@ BOOL pc98_interrupt(CPUState *cpu, u8 vector){
     return pc98_bios_service(m,cpu,vector);
 }
 
+/* INT 18h AH=42h, after NP2kai on a 24 kHz CRT.  CH bits 7-6: 01 the
+   upper 200 lines, 10 the lower, 11 all 400 (00 keeps the area).  A half
+   shows each VRAM line on two rasters (LR 2) with the 200-line flip-flop
+   set.  Bit 5 colour, bit 4 the display page. */
+static void pc98_latch_gdc_display_now(PC98 *m);
+
+enum { AREA_KEEP = 0, AREA_UPPER = 1, AREA_LOWER = 2, AREA_ALL = 3,
+       AREA_UPPER_SAD = 200 * 40, AREA_PAGE_BIT = 0x10, AREA_COLOR_BIT = 0x20,
+       MODE1_COLOR = 0x02 };
+
+static void pc98_graphics_area(PC98 *m, u8 mode){
+    unsigned area = mode >> 6;
+    pc98_scanout_render_to_current(m);
+    if(mode & AREA_COLOR_BIT){
+        m->gdc_mode1 |= MODE1_COLOR;
+    } else {
+        m->gdc_mode1 &= (u8)~MODE1_COLOR;
+    }
+    if(area == AREA_KEEP){
+        return;
+    }
+
+    u16 sad = area == AREA_UPPER ? AREA_UPPER_SAD : 0;
+    m->gdc_param_ram[0] = sad & 0xffu;
+    m->gdc_param_ram[1] = sad >> 8;
+    m->gdc_row_height = area == AREA_ALL ? 1 : 2;
+    m->gdc_doublescan = m->gdc_row_height > 1;
+    if(area == AREA_ALL){
+        m->gdc_mode1 &= (u8)~PC98_GDC_MODE1_200LINE;
+    } else {
+        m->gdc_mode1 |= PC98_GDC_MODE1_200LINE;
+    }
+
+    m->display_page = (mode & AREA_PAGE_BIT) ? 1 : 0;
+    pc98_latch_gdc_display_now(m);
+}
+
 /* INT 1Ch AH=00h: the calendar as six BCD bytes at ES:BX (year, month << 4
    | weekday, day, hour, minute, second).  Fixed, like DOS AH=2Ah, so runs
    repeat: Friday 2025-05-30 12:00:00. */
@@ -2560,6 +2597,7 @@ static BOOL pc98_bios_service(PC98 *m, CPUState *cpu, u8 vector){
         case 0x11: m->cursor_visible = 1; m->text.cursor_enable = 1; set_cf(cpu,0); return TRUE;
         case 0x12: m->cursor_visible = 0; m->text.cursor_enable = 0; set_cf(cpu,0); return TRUE;
         case 0x13: { u16 pos=get_dx(cpu); m->cursor_x=(int)(pos%80u); m->cursor_y=(int)(pos/80u); set_cf(cpu,0); return TRUE; }
+        case 0x42: pc98_graphics_area(m, (u8)(get_cx(cpu) >> 8)); set_cf(cpu,0); return TRUE;
         case 0x40: m->show_graphics = 1; set_cf(cpu,0); return TRUE;
         case 0x41: m->show_graphics = 0; set_cf(cpu,0); return TRUE;
         default: set_cf(cpu,0); return TRUE;
