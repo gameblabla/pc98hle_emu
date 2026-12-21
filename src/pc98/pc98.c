@@ -82,7 +82,9 @@ enum {
     PC98_INT_ENTRY_OFF = 0x0400,                         /* past the DOS info block at 0200 */
     PC98_INT_ENTRY_SIZE = 4,
     PC98_IRQ_VECTOR_FIRST = 0x08,
+    PC98_IRQ_VECTOR_SLAVE = 0x10,    /* the slave PIC's first */
     PC98_IRQ_VECTOR_LAST = 0x17,
+    PIC_EOI = 0x20,                  /* OCW2, non-specific */
     PC98_DOS_INFO_SEG = 0xF000,
     PC98_DOS_INFO_OFF = 0x0200,
     PC98_DOS_DBCS_OFF = 0x0220,
@@ -2338,6 +2340,7 @@ static void bios_font_read(PC98 *m, u16 seg, u16 off, u16 dx){
 }
 
 static BOOL pc98_bios_service(PC98 *m, CPUState *cpu, u8 vector);
+static void pc98_pic_command(PC98 *m, unsigned which, u8 v);
 
 BOOL pc98_interrupt(CPUState *cpu, u8 vector){
     PC98 *m=g_machine; if(!m) return FALSE;
@@ -2349,6 +2352,11 @@ BOOL pc98_interrupt(CPUState *cpu, u8 vector){
     int chained = int_entry_vector(cpu) == vector;
     if(chained && getenv("PC98_TRACE_INTS")) fprintf(stderr,"INT %02X chained\n",vector);
     if(chained && vector >= PC98_IRQ_VECTOR_FIRST && vector <= PC98_IRQ_VECTOR_LAST){
+        /* The BIOS default handlers of the slave's IRQs send the EOIs. */
+        if(vector >= PC98_IRQ_VECTOR_SLAVE){
+            pc98_pic_command(m, 1, PIC_EOI);
+            if(!m->pic_isr[1]) pc98_pic_command(m, 0, PIC_EOI);
+        }
         return TRUE;
     }
     if(!chained && pc98_dispatch_guest_int(m,cpu,vector)){

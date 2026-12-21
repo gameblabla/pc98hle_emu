@@ -1275,7 +1275,60 @@ static int test_extmem_claim(void){
     return 1;
 }
 
+/* A sound handler that chains to the BIOS default gets its EOI there
+   (USMD): two IRQ 12 in a row must both reach it. */
+static int test_slave_irq_chain(void){
+    enum { FM_VECTOR = 0x14, IF_FLAG = 0x200, HANDLER = 0x0200, COUNT = 0x0300, OLD = 0x0310, FRAMES = 4,
+           ADDR_PORT = 0x188, DATA_PORT = 0x18A, REG_TIMER_B = 0x26, REG_CTRL = 0x27, CTRL_B = 0x2A,
+           FRAME_BUDGET = 100000, TICKS_MIN = 2 };
+    /* INC WORD [CS:0300h]; PUSH AX; PUSH DX; MOV DX,188h; MOV AL,27h; OUT DX,AL; MOV DX,18Ah; MOV AL,2Ah;
+       OUT DX,AL; POP DX; POP AX; PUSHF; CALL FAR [CS:0310h]; IRET */
+    static const u8 handler[] = { 0x2E, 0xFF, 0x06, 0x00, 0x03, 0x50, 0x52, 0xBA, 0x88, 0x01, 0xB0, 0x27, 0xEE,
+                                  0xBA, 0x8A, 0x01, 0xB0, 0x2A, 0xEE, 0x5A, 0x58, 0x9C,
+                                  0x2E, 0xFF, 0x1E, 0x10, 0x03, 0xCF };
+    static const u8 idle[] = { 0xEB, 0xFE };
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    u32 base = (u32)TEST_CALLER_SEG << 4;
+    memcpy(m->mem + base, idle, sizeof(idle));
+    memcpy(m->mem + base + HANDLER, handler, sizeof(handler));
+    memcpy(m->mem + base + OLD, m->mem + FM_VECTOR * 4u, 4);
+    m->mem[FM_VECTOR * 4u] = HANDLER & 0xffu;
+    m->mem[FM_VECTOR * 4u + 1u] = HANDLER >> 8;
+    m->mem[FM_VECTOR * 4u + 2u] = TEST_CALLER_SEG & 0xffu;
+    m->mem[FM_VECTOR * 4u + 3u] = TEST_CALLER_SEG >> 8;
+    m->cpu.regs.cs = TEST_CALLER_SEG;
+    m->cpu.regs.eip = base;
+    m->cpu.regs.ss = TEST_CALLER_SEG;
+    m->cpu.regs.esp = 0x1000;
+    m->cpu.regs.eflags |= IF_FLAG;
+    m->cpu.halted = false;
+    m->running = 1;
+    m->sound_enabled = 1;
+
+    pc98_port_write(ADDR_PORT, REG_TIMER_B, 1);
+    pc98_port_write(DATA_PORT, 0xFF, 1);
+    pc98_port_write(ADDR_PORT, REG_CTRL, 1);
+    pc98_port_write(DATA_PORT, CTRL_B, 1);
+    for(int i = 0; i < FRAMES; i++) pc98_run_frame(m, FRAME_BUDGET);
+    unsigned ticks = m->mem[base + COUNT];
+
+    pc98_destroy(m);
+    free(m);
+    if(ticks >= TICKS_MIN) return 0;
+
+    fprintf(stderr, "chained IRQ 12: %u ticks\n", ticks);
+    return 1;
+}
+
 int main(void){
+    if(test_slave_irq_chain()){
+        return 1;
+    }
     if(test_extmem_claim()){
         return 1;
     }
