@@ -42,6 +42,26 @@ enum { PC98_DISK_B_MAX = 16, HDI_IMAGE_PATH = 512 };
 
 #define PC98_AUDIO_AHEAD_MAX 4096u   /* stereo pairs */
 
+typedef struct { HDIFile *file; u32 pos; int used; } PC98DosHandle;
+typedef struct { u16 seg; u16 paras; u8 used; } PC98DosBlock;
+
+enum { PC98_DOS_EXEC_DEPTH = 8, PC98_DOS_HANDLES = 16 };
+
+/* A program suspended by INT 21h AH=4Bh, resumed when its child exits. */
+typedef struct {
+    CPURegisters regs;
+    u16 psp_seg, dos_psp, load_seg, dta_seg, dta_off;
+    u16 resident_top;
+    u16 child_base;                /* first paragraph handed to the child */
+    PC98DosHandle handles[PC98_DOS_HANDLES];
+    u16 alloc_next, mem_limit;
+    unsigned block_count;
+    PC98DosBlock blocks[PC98_DOS_MEM_BLOCKS];
+    int find_index;
+    u8 ivt[0x400];
+    char program_path[512];
+} PC98DosParent;
+
 typedef struct {
     CPUState cpu;
     u8 *mem;
@@ -67,10 +87,9 @@ typedef struct {
     int sound_enabled;
     int fm_irq_in_service;
     u16 resident_top;
-    int dos_child_active;
-    int dos_child_exit;
-    u8 dos_child_exit_code;
-    u16 dos_child_resident_paras;
+    PC98DosParent dos_parents[PC98_DOS_EXEC_DEPTH];
+    int dos_depth;
+    u16 dos_exit_code;         /* INT 21h AH=4Dh: AH how it ended, AL its code */
     int text_layer_visible;
     int analog_16;
     int display_analog_16;
@@ -177,12 +196,12 @@ typedef struct {
     int hdib_cur;
     int hdi_from_host;
     char cwd[HDI_MAX_PATH];
-    struct { HDIFile *file; u32 pos; int used; } dos_handles[16];
+    PC98DosHandle dos_handles[PC98_DOS_HANDLES];
     u16 dos_alloc_next;
     u8 dos_alloc_strategy;     /* INT 21h AX=5801h: 0 first, 1 best, 2 last fit */
     u16 dos_mem_limit;
     unsigned dos_mem_block_count;
-    struct { u16 seg; u16 paras; u8 used; } dos_mem_blocks[PC98_DOS_MEM_BLOCKS];
+    PC98DosBlock dos_mem_blocks[PC98_DOS_MEM_BLOCKS];
     u16 dta_seg, dta_off;
     int find_index;
     char find_pat[HDI_MAX_PATH];   /* the FindFirst pattern FindNext continues */

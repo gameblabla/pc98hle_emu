@@ -107,7 +107,9 @@ enum {
     MPU_STATUS_C0 = 0xC0D2,
     MPU_DATA_E0 = 0xE0D0,
     MPU_STATUS_E0 = 0xE0D2,
-    PC98_COM_BLOCK_PARAS = 0x1000,
+    PC98_COM_BLOCK_PARAS = 0x1000,     /* a .COM's 64 KiB segment */
+    DOS_EXIT_NORMAL = 0,
+    DOS_EXIT_TSR = 3,
     PC98_DOS_VERSION_620 = 0x1406,
     PC98_DOS_CODEPAGE_SJIS = 932,
     PC98_EXTMEM_COPY = 0x90,
@@ -136,7 +138,8 @@ static int pc98_mount_host_dir_for_program(PC98*m,const char*program_path);
 static void setup_psp_fcb(PC98 *m, const char *tail);
 static u8 parse_fcb(PC98 *m, CPUState *cpu);
 static HDIFile *config_shell(HDI *h, char *tail, size_t tail_size);
-static int exec_com_child(PC98 *m, HDIFile *file, CPUState *cpu);
+static int dos_exec(PC98 *m, CPUState *cpu, HDIFile *file, const char *path, const char *tail, int is_com);
+static void dos_resume(PC98 *m, CPUState *cpu, u8 code, u16 keep);
 static void install_case_fn(PC98 *m);
 static void read_exec_tail(PC98 *m, CPUState *cpu, char *tail, size_t size);
 static u16 find_dos_version(PC98 *m, HDIFile *file);
@@ -1701,10 +1704,8 @@ static void install_case_fn(PC98 *m){
 }
 
 static BOOL pc98_terminate_program(PC98 *m, CPUState *cpu, u8 exit_code){
-    if(m->dos_child_active){
-        m->dos_child_exit = 1;
-        m->dos_child_exit_code = exit_code;
-        cpu->halted = true;
+    if(m->dos_depth){
+        dos_resume(m, cpu, exit_code, 0);
         return TRUE;
     }
     fprintf(stderr,"DOS terminate program=%s code=%u\n",m->program_path,exit_code);
@@ -2232,11 +2233,8 @@ static BOOL pc98_bios_service(PC98 *m, CPUState *cpu, u8 vector){
         return TRUE;
     case 0x20: return pc98_terminate_program(m,cpu,0);
     case 0x27: /* old-style TSR: DX = bytes of the code segment to keep */
-        if(m->dos_child_active){
-            m->dos_child_resident_paras = (u16)(((get_dx(cpu)+15u)>>4) + 0x10u);
-            m->dos_child_exit = 1;
-            m->dos_child_exit_code = 0;
-            cpu->halted = true;
+        if(m->dos_depth){
+            dos_resume(m, cpu, 0, (u16)(((get_dx(cpu)+15u)>>4) + 0x10u));
             return TRUE;
         }
         return pc98_terminate_program(m,cpu,0);
@@ -2462,15 +2460,7 @@ static BOOL pc98_bios_service(PC98 *m, CPUState *cpu, u8 vector){
             int is_com=file && hdi_read_file(hdi_owner(m,file),file,0,signature,sizeof(signature))==sizeof(signature) &&
                 !((signature[0]=='M' && signature[1]=='Z') ||
                   (signature[0]=='Z' && signature[1]=='M'));
-            if(is_com && exec_com_child(m,file,cpu)){
-                set_ax(cpu,0);
-                set_cf(cpu,0);
-                return TRUE;
-            }
-            if(file && load_hdi_program_file(m,resolved,file)){
-                setup_psp_tail(m,tail,resolved);
-                set_ax(cpu,0);
-                set_cf(cpu,0);
+            if(file && dos_exec(m,cpu,file,resolved,tail,is_com)){
                 return TRUE;
             }
 
@@ -2479,7 +2469,7 @@ static BOOL pc98_bios_service(PC98 *m, CPUState *cpu, u8 vector){
             set_cf(cpu,1);
             return TRUE;
         }
-        case 0x4d: set_ax(cpu,0); set_cf(cpu,0); return TRUE;
+        case 0x4d: set_ax(cpu,m->dos_exit_code); m->dos_exit_code=0; set_cf(cpu,0); return TRUE;
         case 0x43: { /* file attributes: AL=0 get into CX, AL=1 set from CX */
             char p[HDI_MAX_PATH]; dos_path_from_guest(m,p,sizeof(p),get_ds(cpu),get_dx(cpu));
             HDIFile *f=hdi_find_any(m,p);
@@ -2497,11 +2487,8 @@ static BOOL pc98_bios_service(PC98 *m, CPUState *cpu, u8 vector){
         case 0x31: { /* terminate and stay resident: DX = paragraphs to keep */
             u16 keep=get_dx(cpu);
             if(keep < 0x11u) keep = 0x11u;
-            if(m->dos_child_active){
-                m->dos_child_resident_paras = keep;
-                m->dos_child_exit = 1;
-                m->dos_child_exit_code = al(cpu);
-                cpu->halted = true;
+            if(m->dos_depth){
+                dos_resume(m, cpu, al(cpu), keep);
                 return TRUE;
             }
             return pc98_terminate_program(m,cpu,al(cpu));
@@ -2511,7 +2498,7 @@ static BOOL pc98_bios_service(PC98 *m, CPUState *cpu, u8 vector){
             fprintf(stderr,"DOS INT21h AH=%02X not implemented at %04X:%04X\n", ah(cpu), cpu->regs.cs,(u16)cpu->regs.eip);
             /* A resident driver being installed gets an error back so it can
                refuse to install; only the game itself is worth stopping for. */
-            if(m->dos_child_active){ set_ax(cpu,1); set_cf(cpu,1); return TRUE; }
+            if(m->dos_depth){ set_ax(cpu,1); set_cf(cpu,1); return TRUE; }
             cpu->halted=true; return TRUE;
         }
     case 0x16:
@@ -3467,106 +3454,183 @@ static void pc98_setup_com_psp(PC98 *m, u16 psp_seg, u16 top_seg, const char *ta
     m->mem[p+0x81+n] = 0x0D;
 }
 
-static u16 run_com_child(PC98 *m, const char *path, const char *tail){
-    HDIFile *f = hdi_find_any(m, path);
-    if(!f){ return 0; }
-    u8 *buf=NULL; u32 len=0;
-    if(!hdi_read_file_all(hdi_owner(m,f),f,&buf,&len)){ return 0; }
+/* EXEC suspends the caller and loads the child into the largest free block,
+   as DOS does:
 
-    u16 psp_seg = m->resident_top;
-    u32 base = phys(psp_seg,0x100);
-    if(base + len >= PC98_MEM_SIZE){ free(buf); return 0; }
-    pc98_setup_com_psp(m, psp_seg, (u16)(PC98_MEM_SIZE>>4), tail);
-    memcpy(m->mem+base, buf, len);
-    free(buf);
+     0050 [caller][env|PSP child .............][caller's last-fit block] A000
+                  ^ child_base = resident_top   ^ child_cap
 
-    CPUState *c=&m->cpu;
-    CPUState saved=*c;
-    u8 saved_ivt[0x400];
-    memcpy(saved_ivt,m->mem,sizeof(saved_ivt));
-    i386_reset(c);
-    c->memory=m->mem; c->memory_size=PC98_MEM_SIZE;
-    c->port_read=pc98_port_read; c->port_write=pc98_port_write;
-    c->mmio_read=pc98_mmio_read; c->mmio_write=pc98_mmio_write;
-    c->interrupt_handler=pc98_interrupt;
-    c->regs.cs=c->regs.ds=c->regs.es=c->regs.ss=psp_seg;
-    c->regs.eip=phys(psp_seg,0x100);
-    c->regs.esp=0xFFFE;
-    c->regs.eflags=0x202;
-    c->halted=false;
-    /* A .COM owns all of memory above its PSP until it says otherwise. */
-    m->mem[phys(psp_seg,0)+0xFE]=0; m->mem[phys(psp_seg,0)+0xFF]=0;
-
-    m->dos_child_active=1;
-    m->dos_child_exit=0;
-    m->dos_child_exit_code=0;
-    m->dos_child_resident_paras=0;
-    /* The child runs to completion inside one host step, but drivers still
-       pace themselves on the GDC's vertical retrace: keep the parent's clock
-       running and roll the frame over as the child's cycles pass. */
-    u64 saved_frame_start=m->gdc_frame_start_cycle;
-    u32 frame_span=m->gdc_frame_cycles ? m->gdc_frame_cycles : 20000u;
-    c->cycle_count=saved.cycle_count;
-    unsigned steps=0;
-    while(!m->dos_child_exit && steps < 200000000u){
-        steps++;
-        if(c->halted && !(c->regs.eflags & EFLAGS_IF)){
-            break;      /* nothing can wake it */
+   The loaders clear memory from resident_top up; the caller's blocks above
+   the child are kept across the load and cap the child's heap.  On exit the
+   caller resumes after its INT 21h; a TSR's paragraphs stay. */
+static u16 dos_child_base(const PC98 *m){
+    u16 base = 0, best = 0;
+    for(unsigned i = 0; i < m->dos_mem_block_count; i++){
+        const PC98DosBlock *b = &m->dos_mem_blocks[i];
+        if(!b->used && b->paras > best){
+            best = b->paras;
+            base = b->seg;
         }
-        if(c->halted){
-            /* HLT waits for a timer, as in pc98_run_cpu_until. */
-            c->cycle_count += HALT_IDLE_CYCLES;
-        } else {
-            i386_step(c);
-        }
-        if(c->cycle_count - m->gdc_frame_start_cycle >= frame_span) m->gdc_frame_start_cycle += frame_span;
-
-        /* Installers time themselves on interrupts: PMD's waittest counts
-           IRQ 0 ticks across a busy loop and never ends without them. */
-        pc98_try_deliver_pit_irq(m);
-        pc98_try_deliver_fm_irq(m);
     }
-    m->dos_child_active=0;
-    m->gdc_frame_start_cycle=saved_frame_start;
-
-    u16 keep=m->dos_child_resident_paras;
-    u16 resident_end=(u16)(psp_seg+keep);
-    /* A TSR owns handlers inside the paragraphs it retained. */
-    for(unsigned vector=0;vector<256u;vector++){
-        u32 ivt=vector*4u;
-        u16 seg=(u16)(m->mem[ivt+2]|((u16)m->mem[ivt+3]<<8));
-        if(!keep || seg<psp_seg || seg>=resident_end){
-            memcpy(m->mem+ivt,saved_ivt+ivt,4);
-        }
-        m->int_vec_off[vector]=(u16)(m->mem[ivt]|((u16)m->mem[ivt+1]<<8));
-        m->int_vec_seg[vector]=(u16)(m->mem[ivt+2]|((u16)m->mem[ivt+3]<<8));
-    }
-    fprintf(stderr,"DOS child %s%s: %s after %u steps, keeping %u paragraphs\n",
-            path, tail?tail:"", m->dos_child_exit?"exited":"ran away", steps, keep);
-    *c = saved;
-    if(keep){ m->resident_top = (u16)(psp_seg + keep); }
-    return keep;
+    return base > m->resident_top ? base : m->resident_top;
 }
 
-static int exec_com_child(PC98 *m, HDIFile *file, CPUState *cpu){
-    u16 child_seg=0;
-    u16 max_paras=0;
-    if(!pc98_dos_mem_alloc(m,PC98_COM_BLOCK_PARAS,&child_seg,&max_paras)){
+static u16 dos_child_cap(const PC98 *m, u16 base){
+    u16 cap = m->dos_mem_top;
+    for(unsigned i = 0; i < m->dos_mem_block_count; i++){
+        const PC98DosBlock *b = &m->dos_mem_blocks[i];
+        if(b->used && b->seg >= base && b->seg < cap){
+            cap = b->seg;
+        }
+    }
+    return cap;
+}
+
+static void dos_save_parent(PC98 *m, CPUState *cpu, PC98DosParent *p){
+    p->regs = cpu->regs;
+    p->psp_seg = m->psp_seg;
+    p->dos_psp = m->dos_psp;
+    p->load_seg = m->load_seg;
+    p->dta_seg = m->dta_seg;
+    p->dta_off = m->dta_off;
+    p->resident_top = m->resident_top;
+    memcpy(p->handles, m->dos_handles, sizeof(p->handles));
+    p->alloc_next = m->dos_alloc_next;
+    p->mem_limit = m->dos_mem_limit;
+    p->block_count = m->dos_mem_block_count;
+    memcpy(p->blocks, m->dos_mem_blocks, sizeof(p->blocks));
+    p->find_index = m->find_index;
+    memcpy(p->ivt, m->mem, sizeof(p->ivt));
+    snprintf(p->program_path, sizeof(p->program_path), "%s", m->program_path);
+}
+
+/* A .COM owns its 64 KiB segment; the heap starts above it.  Its MCB takes
+   the block's first paragraph, the PSP the next. */
+static int load_com_child(PC98 *m, const char *path, const u8 *buf, u32 len, const char *tail){
+    u16 psp = (u16)(m->resident_top + 1);
+    if(phys(psp, 0x100) + len >= PC98_MEM_SIZE || len > 0xFF00u){
         return 0;
     }
 
-    char tail[128];
-    read_exec_tail(m,cpu,tail,sizeof(tail));
-    u16 parent_top=m->resident_top;
-    m->resident_top=child_seg;
-    u16 keep=run_com_child(m,file->path,tail);
-    if(keep){
+    pc98_setup_com_psp(m, psp, m->dos_mem_top, tail);
+    memcpy(m->mem + phys(psp, 0x100), buf, len);
+    m->psp_seg = m->dos_psp = m->load_seg = psp;
+    m->dta_seg = psp;
+    m->dta_off = 0x80;
+    pc98_dos_mem_reset(m, (u16)(psp + PC98_COM_BLOCK_PARAS), m->dos_mem_top);
+    set_asset_dir(m, path);
+
+    /* RET from the entry jumps to PSP:0000, INT 20h. */
+    setup_com_regs(m);
+    m->mem[phys(psp, 0xFFFE)] = 0;
+    m->mem[phys(psp, 0xFFFF)] = 0;
+    fprintf(stderr, "DOS exec COM %s%s at %04X:0100\n", path, tail, psp);
+    return 1;
+}
+
+static int dos_exec(PC98 *m, CPUState *cpu, HDIFile *file, const char *path, const char *tail, int is_com){
+    if(m->dos_depth >= PC98_DOS_EXEC_DEPTH){
+        return 0;
+    }
+
+    u8 *buf = NULL;
+    u32 len = 0;
+    if(!hdi_read_file_all(hdi_owner(m, file), file, &buf, &len)){
+        return 0;
+    }
+
+    /* The caller resumes with AX=0, CF=0. */
+    PC98DosParent *p = &m->dos_parents[m->dos_depth];
+    set_ax(cpu, 0);
+    set_cf(cpu, 0);
+    dos_save_parent(m, cpu, p);
+    p->child_base = dos_child_base(m);
+    u16 cap = dos_child_cap(m, p->child_base);
+    u32 kept_at = (u32)cap << 4, kept_len = ((u32)m->dos_mem_top << 4) - kept_at;
+    u8 *kept = malloc(kept_len ? kept_len : 1);
+    if(!kept){
+        free(buf);
+        return 0;
+    }
+    memcpy(kept, m->mem + kept_at, kept_len);
+    m->resident_top = p->child_base;
+    m->dos_depth++;
+
+    int ok = 0;
+    if(is_com){
+        ok = load_com_child(m, path, buf, len, tail);
+    } else if(pc98_load_program_bytes(m, path, buf, len)){
+        set_asset_dir(m, path);
+        setup_psp_tail(m, tail, path);
+        ok = 1;
+    }
+    free(buf);
+    memcpy(m->mem + kept_at, kept, kept_len);
+    free(kept);
+    if(ok && m->dos_mem_block_count && m->dos_mem_blocks[0].seg < cap){
+        pc98_dos_mem_reset(m, m->dos_mem_blocks[0].seg, cap);
+    }
+    if(ok){
         return 1;
     }
 
-    pc98_dos_mem_free(m,child_seg);
-    m->resident_top=parent_top;
-    return 1;
+    m->dos_depth--;
+    m->resident_top = p->resident_top;
+    return 0;
+}
+
+/* Back to the suspended caller. keep: paragraphs from the child's PSP a TSR
+   retains (0: a normal exit frees everything, its vectors included). */
+static void dos_resume(PC98 *m, CPUState *cpu, u8 code, u16 keep){
+    PC98DosParent *p = &m->dos_parents[--m->dos_depth];
+    u16 child_psp = m->psp_seg;
+    u16 kept_top = keep ? (u16)(child_psp + keep) : p->child_base;
+
+    /* Vectors into freed memory go back to the caller's. */
+    for(unsigned vector = 0; vector < 256u; vector++){
+        u32 ivt = vector * 4u;
+        u16 seg = (u16)(m->mem[ivt + 2] | ((u16)m->mem[ivt + 3] << 8));
+        if(seg >= kept_top && seg < m->dos_mem_top){
+            memcpy(m->mem + ivt, p->ivt + ivt, 4);
+        }
+        m->int_vec_off[vector] = (u16)(m->mem[ivt] | ((u16)m->mem[ivt + 1] << 8));
+        m->int_vec_seg[vector] = (u16)(m->mem[ivt + 2] | ((u16)m->mem[ivt + 3] << 8));
+    }
+
+    fprintf(stderr, "DOS exit %s code=%u keep=%u -> %s\n", m->program_path, code, keep, p->program_path);
+    u64 cycles = cpu->cycle_count;
+    cpu->regs = p->regs;
+    cpu->cycle_count = cycles;
+    cpu->halted = false;
+    m->psp_seg = p->psp_seg;
+    m->dos_psp = p->dos_psp;
+    m->load_seg = p->load_seg;
+    m->dta_seg = p->dta_seg;
+    m->dta_off = p->dta_off;
+    memcpy(m->dos_handles, p->handles, sizeof(m->dos_handles));
+    m->dos_alloc_next = p->alloc_next;
+    m->dos_mem_limit = p->mem_limit;
+    m->dos_mem_block_count = p->block_count;
+    memcpy(m->dos_mem_blocks, p->blocks, sizeof(m->dos_mem_blocks));
+    m->find_index = p->find_index;
+    set_asset_dir(m, p->program_path);
+    m->dos_exit_code = (u16)((keep ? DOS_EXIT_TSR : DOS_EXIT_NORMAL) << 8 | code);
+    if(!keep){
+        m->resident_top = p->resident_top;
+        return;
+    }
+
+    /* The caller's free heap loses what the TSR now holds. */
+    m->resident_top = kept_top;
+    for(unsigned i = 0; i < m->dos_mem_block_count; i++){
+        PC98DosBlock *b = &m->dos_mem_blocks[i];
+        u16 top = (u16)(b->seg + b->paras);
+        if(b->used || b->seg >= kept_top || top <= p->child_base){
+            continue;
+        }
+        b->paras = top > kept_top ? (u16)(top - kept_top) : 0;
+        b->seg = kept_top;
+    }
 }
 
 static void read_exec_tail(PC98 *m, CPUState *cpu, char *tail, size_t size){

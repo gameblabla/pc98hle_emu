@@ -22,7 +22,7 @@ enum {
     FM_JUMPER_MASK = 0xC0,
     FM_JUMPER_INT5 = 0xC0,
     CHILD_TICKS_SEG = 0x9000,
-    CHILD_TEST_FRAMES = 4,
+    CHILD_TEST_FRAMES = 56,             /* children run in real time: CHILD.COM busy-waits ~0.6 s */
     PCM86_ID_PORT = 0xA460,
     BOARD_ID_MASK = 0xF0,
     BOARD_ID_86 = 0x40,
@@ -522,7 +522,7 @@ static int test_guest_int(void){
     m->mem[ivt + 3] = TEST_HANDLER_SEG >> 8;
     m->cpu.regs.cs = TEST_CALLER_SEG;
     m->cpu.regs.eip = TEST_CALLER_SEG << 4;
-    m->dos_child_active = 1;
+    m->dos_depth = 1;
 
     pc98_interrupt(&m->cpu, KAO_INT);
 
@@ -753,6 +753,59 @@ static int test_calendar_read(void){
         fprintf(stderr, "INT 1Ch AH=00h did not read the calendar\n");
     }
 
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
+/* EXEC returns to the caller: CHILD.COM exits with code 7, PARENT.COM
+   resumes after its INT 21h and reads the code back with AH=4Dh. */
+enum { RESUME_RESULT_OFF = 0x0138, RESUME_CHILD_CODE = 7 };
+
+static const u8 resume_parent_program[] = {
+    0x8C, 0xC8, 0x8E, 0xD8, 0x8E, 0xC0,     /* ds = es = cs */
+    0x8C, 0x0E, 0x2C, 0x01,                 /* mov [params+4],cs */
+    0xBA, 0x1E, 0x01,                       /* mov dx,name */
+    0xBB, 0x28, 0x01,                       /* mov bx,params */
+    0xB8, 0x00, 0x4B, 0xCD, 0x21,           /* EXEC */
+    0xB4, 0x4D, 0xCD, 0x21,                 /* child's exit code */
+    0xA3, 0x38, 0x01,                       /* mov [result],ax */
+    0xEB, 0xFE,
+    'C', 'H', 'I', 'L', 'D', '.', 'C', 'O', 'M', 0,
+    0x00, 0x00, 0x36, 0x01, 0x00, 0x00,     /* env, tail */
+    0, 0, 0, 0, 0, 0, 0, 0,                 /* FCBs */
+    0x00, 0x0D,                             /* empty tail */
+    0xFF, 0xFF,                             /* result */
+};
+
+static const u8 resume_child_program[] = {
+    0xB8, RESUME_CHILD_CODE, 0x4C, 0xCD, 0x21,
+};
+
+static int test_exec_resume(void){
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    m->hdi_mounted = 1;
+    int ready = add_disk_file(&m->hdi, "CHILD.COM", resume_child_program,
+                              sizeof(resume_child_program)) &&
+        pc98_load_program_bytes(m, "PARENT.COM", resume_parent_program,
+                                sizeof(resume_parent_program));
+    u16 parent = m->load_seg;
+    for(unsigned f = 0; ready && f < CHILD_TEST_FRAMES; f++){
+        pc98_run_frame(m, PIT_TEST_FRAME_CYCLES);
+    }
+
+    u32 at = ((u32)parent << 4) + RESUME_RESULT_OFF;
+    unsigned result = m->mem[at] | ((unsigned)m->mem[at + 1] << 8);
+    int failed = !ready || result != RESUME_CHILD_CODE || m->dos_depth != 0;
+    if(failed){
+        fprintf(stderr, "EXEC did not resume the parent: AH=4Dh gave %04X\n", result);
+    }
+    hdi_unmount(&m->hdi);
     pc98_destroy(m);
     free(m);
     return failed;
@@ -999,6 +1052,10 @@ int main(void){
     }
 
     if(test_calendar_read()){
+        return 1;
+    }
+
+    if(test_exec_resume()){
         return 1;
     }
 
