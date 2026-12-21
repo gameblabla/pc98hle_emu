@@ -732,6 +732,36 @@ static int test_child_pit_irq(void){
     return failed;
 }
 
+/* INT 18h AH=16h fills text VRAM: DL every code, DH every attribute, up
+   to the memory switches at A3FE2h.  DH=0 hides the whole text layer. */
+static int test_text_fill(void){
+    enum { CRT_INT = 0x18, TEXT_FILL = 0x16, CODE = 0xA0000, ATTR = 0xA2000,
+           ATTR_END = 0xA3FE0, SWITCH = 0xA3FE2, FILL_CHAR = 0x20, FILL_ATTR = 0x00 };
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    m->mem[CODE + 2] = 'A';
+    m->mem[ATTR + 2] = 0xE1;
+    m->mem[ATTR_END - 2] = 0xE1;
+    m->mem[SWITCH] = 0x5A;
+    m->cpu.regs.eax = TEXT_FILL << 8;
+    m->cpu.regs.edx = FILL_ATTR << 8 | FILL_CHAR;
+    pc98_interrupt(&m->cpu, CRT_INT);
+
+    int failed = m->mem[CODE + 2] != FILL_CHAR || m->mem[ATTR + 2] != FILL_ATTR ||
+        m->mem[ATTR_END - 2] != FILL_ATTR || m->mem[SWITCH] != 0x5A;
+    if(failed){
+        fprintf(stderr, "INT 18h AH=16h did not fill text VRAM\n");
+    }
+
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
 /* INT 1Ch AH=00h reads the calendar: BCD year, month << 4 | weekday,
    day, hour, minute, second.  Fixed, as DOS AH=2Ah, so runs repeat. */
 static int test_calendar_read(void){
@@ -1048,6 +1078,10 @@ int main(void){
     }
 
     if(test_create_psp()){
+        return 1;
+    }
+
+    if(test_text_fill()){
         return 1;
     }
 

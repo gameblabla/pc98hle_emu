@@ -20,6 +20,7 @@
 
 #define PC98_TEXT_VRAM_CODE 0xA0000u
 #define PC98_TEXT_VRAM_ATTR 0xA2000u
+#define PC98_TEXT_SWITCHES 0xA3FE0u   /* memory switches follow the attributes */
 #define PC98_TEXT_PRAM_SIZE 16u
 #define PC98_TEXT_COLORS    8u
 #define PC98_TEXT_DEF_PITCH 80u   /* cells per row in 80-column mode */

@@ -2545,6 +2545,17 @@ static BOOL pc98_bios_service(PC98 *m, CPUState *cpu, u8 vector){
            panning CGs, then calls 0Dh to drop it for the full-width title and
            character cards and 0Ch to bring it back. */
         case 0x0C: m->text_layer_visible = 1; set_cf(cpu,0); return TRUE;
+        case 0x16: { /* fill text VRAM: DL every code, DH every attribute; the memory switches from A3FE2h stay */
+            for(u32 a = PC98_TEXT_VRAM_CODE; a < PC98_TEXT_VRAM_ATTR; a += 2){
+                m->mem[a] = dl(cpu);
+                m->mem[a + 1] = 0;
+            }
+            for(u32 a = PC98_TEXT_VRAM_ATTR; a < PC98_TEXT_SWITCHES; a += 2){
+                m->mem[a] = dh(cpu);
+            }
+            set_cf(cpu,0);
+            return TRUE;
+        }
         case 0x0D: m->text_layer_visible = 0; set_cf(cpu,0); return TRUE;
         case 0x11: m->cursor_visible = 1; m->text.cursor_enable = 1; set_cf(cpu,0); return TRUE;
         case 0x12: m->cursor_visible = 0; m->text.cursor_enable = 0; set_cf(cpu,0); return TRUE;
