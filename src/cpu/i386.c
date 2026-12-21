@@ -793,6 +793,19 @@ static inline void branch_rel(CPUState* cpu, i32 rel) {
     cpu->regs.eip = base + ((cpu->regs.eip - base + (u32)rel) & 0xFFFFu);
 }
 
+/* Displacement of a near branch: the operand size selects rel16 or rel32. */
+static i32 fetch_near_rel(CPUState* cpu, BOOL operand_size_16) {
+    if (operand_size_16) {
+        i16 rel = (i16)read16(cpu, cpu->regs.eip);
+        cpu->regs.eip += 2;
+        return rel;
+    }
+
+    i32 rel = (i32)read32(cpu, cpu->regs.eip);
+    cpu->regs.eip += 4;
+    return rel;
+}
+
 void i386_reset(CPUState* cpu) {
     cpu->regs.eip = 0;
     cpu->halted = false;
@@ -876,6 +889,7 @@ static const u8 i386_cycles_386_0f[256] = {
 static inline u32 i386_rep_iterations(u8 opcode, u8 repeat_prefix, u32 ecx_before, u32 ecx_after) {
     if(!(repeat_prefix == 0xF2 || repeat_prefix == 0xF3)) return 1u;
     switch(opcode){
+        case 0x6C: case 0x6D: case 0x6E: case 0x6F:
         case 0xA4: case 0xA5: case 0xA6: case 0xA7:
         case 0xAA: case 0xAB: case 0xAC: case 0xAD:
         case 0xAE: case 0xAF:
@@ -891,7 +905,8 @@ static inline u32 i386_estimate_386_cycles(CPUState* cpu, u8 opcode, u8 repeat_p
         c = i386_cycles_386_0f[op2];
     }
     if((repeat_prefix == 0xF2 || repeat_prefix == 0xF3) &&
-       (opcode == 0xA4 || opcode == 0xA5 || opcode == 0xA6 || opcode == 0xA7 ||
+       ((opcode >= 0x6C && opcode <= 0x6F) ||
+        opcode == 0xA4 || opcode == 0xA5 || opcode == 0xA6 || opcode == 0xA7 ||
         opcode == 0xAA || opcode == 0xAB || opcode == 0xAC || opcode == 0xAD ||
         opcode == 0xAE || opcode == 0xAF)){
         u32 n = i386_rep_iterations(opcode, repeat_prefix, ecx_before, cpu->regs.ecx);
@@ -1526,6 +1541,41 @@ static void execute_instruction(CPUState* cpu) {
                     if ((repeat_prefix == 0xF3 && !GET_ZF(cpu)) ||
                         (repeat_prefix == 0xF2 && GET_ZF(cpu))) break;
                 }
+            }
+            break;
+        }
+
+        /* String port I/O.  INS writes ES:DI; OUTS reads DS:SI, where a
+           segment override applies: "CS OUTSB" sends CS:SI to port DX. */
+        case 0x6C:  /* INSB */
+        case 0x6D: { /* INSW/INSD */
+            u32 width = opcode == 0x6C ? 1u : operand_size_16 ? 2u : 4u;
+            u16 port = (u16)cpu->regs.edx;
+            u32 count = STR_HAS_REP() ? STR_GET_COUNT() : 1u;
+            while (count != 0u) {
+                u32 dst = es_base + STR_GET_INDEX(cpu->regs.edi);
+                if (width == 1u) write8(cpu, dst, i386_in8(cpu, port));
+                else if (width == 2u) write16(cpu, dst, i386_in16(cpu, port));
+                else write32(cpu, dst, i386_in32(cpu, port));
+                STR_ADVANCE(cpu->regs.edi, width);
+                count--;
+                if (STR_HAS_REP()) STR_SET_COUNT(count);
+            }
+            break;
+        }
+        case 0x6E:  /* OUTSB */
+        case 0x6F: { /* OUTSW/OUTSD */
+            u32 width = opcode == 0x6E ? 1u : operand_size_16 ? 2u : 4u;
+            u16 port = (u16)cpu->regs.edx;
+            u32 count = STR_HAS_REP() ? STR_GET_COUNT() : 1u;
+            while (count != 0u) {
+                u32 src = seg_base + STR_GET_INDEX(cpu->regs.esi);
+                if (width == 1u) i386_out8(cpu, port, read8(cpu, src));
+                else if (width == 2u) i386_out16(cpu, port, read16(cpu, src));
+                else i386_out32(cpu, port, read32(cpu, src));
+                STR_ADVANCE(cpu->regs.esi, width);
+                count--;
+                if (STR_HAS_REP()) STR_SET_COUNT(count);
             }
             break;
         }
@@ -4114,20 +4164,22 @@ static void execute_instruction(CPUState* cpu) {
                     break;
                 }
                 /* Conditional jumps (long) */
-                case 0x84: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_ZF(cpu)) branch_rel(cpu, rel); break; }  /* JZ */
-                case 0x85: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (!GET_ZF(cpu)) branch_rel(cpu, rel); break; } /* JNZ */
-                case 0x8C: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_SF(cpu) != GET_OF(cpu)) branch_rel(cpu, rel); break; } /* JL */
-                case 0x8D: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_SF(cpu) == GET_OF(cpu)) branch_rel(cpu, rel); break; } /* JGE */
-                case 0x8E: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_ZF(cpu) || GET_SF(cpu) != GET_OF(cpu)) branch_rel(cpu, rel); break; } /* JLE */
-                case 0x8F: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (!GET_ZF(cpu) && GET_SF(cpu) == GET_OF(cpu)) branch_rel(cpu, rel); break; } /* JG */
-                case 0x80: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_OF(cpu)) branch_rel(cpu, rel); break; }  /* JO */
-                case 0x81: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (!GET_OF(cpu)) branch_rel(cpu, rel); break; } /* JNO */
-                case 0x82: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_CF(cpu)) branch_rel(cpu, rel); break; }  /* JB/JC */
-                case 0x83: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (!GET_CF(cpu)) branch_rel(cpu, rel); break; } /* JNB/JAE */
-                case 0x86: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_CF(cpu) || GET_ZF(cpu)) branch_rel(cpu, rel); break; } /* JBE */
-                case 0x87: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (!GET_CF(cpu) && !GET_ZF(cpu)) branch_rel(cpu, rel); break; } /* JA */
-                case 0x88: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (GET_SF(cpu)) branch_rel(cpu, rel); break; } /* JS */
-                case 0x89: { i32 rel = (i32)read32(cpu, cpu->regs.eip); cpu->regs.eip += 4; if (!GET_SF(cpu)) branch_rel(cpu, rel); break; } /* JNS */
+                case 0x84: { i32 rel = fetch_near_rel(cpu, operand_size_16); if (GET_ZF(cpu)) branch_rel(cpu, rel); break; }  /* JZ */
+                case 0x85: { i32 rel = fetch_near_rel(cpu, operand_size_16); if (!GET_ZF(cpu)) branch_rel(cpu, rel); break; } /* JNZ */
+                case 0x8C: { i32 rel = fetch_near_rel(cpu, operand_size_16); if (GET_SF(cpu) != GET_OF(cpu)) branch_rel(cpu, rel); break; } /* JL */
+                case 0x8D: { i32 rel = fetch_near_rel(cpu, operand_size_16); if (GET_SF(cpu) == GET_OF(cpu)) branch_rel(cpu, rel); break; } /* JGE */
+                case 0x8E: { i32 rel = fetch_near_rel(cpu, operand_size_16); if (GET_ZF(cpu) || GET_SF(cpu) != GET_OF(cpu)) branch_rel(cpu, rel); break; } /* JLE */
+                case 0x8F: { i32 rel = fetch_near_rel(cpu, operand_size_16); if (!GET_ZF(cpu) && GET_SF(cpu) == GET_OF(cpu)) branch_rel(cpu, rel); break; } /* JG */
+                case 0x80: { i32 rel = fetch_near_rel(cpu, operand_size_16); if (GET_OF(cpu)) branch_rel(cpu, rel); break; }  /* JO */
+                case 0x81: { i32 rel = fetch_near_rel(cpu, operand_size_16); if (!GET_OF(cpu)) branch_rel(cpu, rel); break; } /* JNO */
+                case 0x82: { i32 rel = fetch_near_rel(cpu, operand_size_16); if (GET_CF(cpu)) branch_rel(cpu, rel); break; }  /* JB/JC */
+                case 0x83: { i32 rel = fetch_near_rel(cpu, operand_size_16); if (!GET_CF(cpu)) branch_rel(cpu, rel); break; } /* JNB/JAE */
+                case 0x86: { i32 rel = fetch_near_rel(cpu, operand_size_16); if (GET_CF(cpu) || GET_ZF(cpu)) branch_rel(cpu, rel); break; } /* JBE */
+                case 0x87: { i32 rel = fetch_near_rel(cpu, operand_size_16); if (!GET_CF(cpu) && !GET_ZF(cpu)) branch_rel(cpu, rel); break; } /* JA */
+                case 0x88: { i32 rel = fetch_near_rel(cpu, operand_size_16); if (GET_SF(cpu)) branch_rel(cpu, rel); break; } /* JS */
+                case 0x89: { i32 rel = fetch_near_rel(cpu, operand_size_16); if (!GET_SF(cpu)) branch_rel(cpu, rel); break; } /* JNS */
+                case 0x8A: { i32 rel = fetch_near_rel(cpu, operand_size_16); if (GET_PF(cpu)) branch_rel(cpu, rel); break; } /* JP */
+                case 0x8B: { i32 rel = fetch_near_rel(cpu, operand_size_16); if (!GET_PF(cpu)) branch_rel(cpu, rel); break; } /* JNP */
                 
                 /* SETcc r/m8 */
                 case 0x90: case 0x91: case 0x92: case 0x93:
@@ -4513,14 +4565,6 @@ static void execute_instruction(CPUState* cpu) {
             }
             break;
         }
-
-        /* String I/O instructions - stub implementations */
-        case 0x6C:  /* INSB */
-        case 0x6D:  /* INSD/INSW */
-        case 0x6E:  /* OUTSB */
-        case 0x6F:  /* OUTSD/OUTSW */
-            /* Skip string I/O - not implemented */
-            break;
 
         /* Port I/O instructions - stub implementations */
         case 0xE4:  /* IN AL, imm8 */

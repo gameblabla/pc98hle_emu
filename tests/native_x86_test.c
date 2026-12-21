@@ -275,7 +275,102 @@ static int test_branch_wrap(unsigned char opcode, const char *name){
     return failed;
 }
 
+/* Near Jcc in 16-bit code has a two-byte displacement, taken or not. */
+static int test_near_jcc16(void){
+    enum { LENGTH = 4, REL = 0x20, FLAG_SETS = 2 };
+    static const u32 flags[FLAG_SETS] = { 0, EFLAGS_CF | EFLAGS_ZF | EFLAGS_SF | EFLAGS_PF };
+
+    for(unsigned test = 0; test < 16u * FLAG_SETS; test++){
+        unsigned char memory[TEST_MEM_SIZE] = { 0x0f, (unsigned char)(0x80u | (test & 15u)), REL, 0, 0x90, 0x90 };
+        CPUState near_cpu;
+        CPUState short_cpu;
+        i386_init(&near_cpu, memory, sizeof(memory));
+        near_cpu.regs.eflags |= flags[test >> 4];
+        i386_step(&near_cpu);
+
+        memory[0] = (unsigned char)(0x70u | (test & 15u));
+        memory[1] = REL;
+        i386_init(&short_cpu, memory, sizeof(memory));
+        short_cpu.regs.eflags |= flags[test >> 4];
+        i386_step(&short_cpu);
+
+        u32 expected = short_cpu.regs.eip == 2u ? LENGTH : LENGTH + REL;
+        if(near_cpu.regs.eip == expected && !near_cpu.halted) continue;
+
+        fprintf(stderr, "near Jcc 0F %02X: eip=%X, expected %X\n", 0x80u | (test & 15u),
+                (unsigned)near_cpu.regs.eip, (unsigned)expected);
+        return 1;
+    }
+
+    return 0;
+}
+
+static unsigned port_log[8];
+static unsigned port_count;
+
+static void log_port(u16 port, u32 value, u32 size){
+    if(port_count < 8u){
+        port_log[port_count++] = (unsigned)port << 16 | (unsigned)size << 12 | (value & 0xfffu);
+    }
+}
+
+static u32 count_port(u16 port, u32 size){
+    (void)port;
+    (void)size;
+    return ++port_count;
+}
+
+/* String port I/O: CS OUTSB takes its byte through the override, REP OUTSW
+   sends CX words, REP INSB fills ES:DI. */
+static int test_string_io(void){
+    enum { DATA = 0x100, DEST = 0x200, PORT = 0xA5 };
+    static const unsigned char code[] = {
+        0x2e, 0x6e,       /* CS OUTSB */
+        0xf3, 0x6f,       /* REP OUTSW */
+        0xf3, 0x6c,       /* REP INSB */
+    };
+    static const unsigned expected[] = {
+        PORT << 16 | 1 << 12 | 0x20, PORT << 16 | 2 << 12 | 0x201, PORT << 16 | 2 << 12 | 0x403,
+    };
+    unsigned char memory[TEST_MEM_SIZE] = { 0 };
+    static const unsigned char data[] = { 0x20, 0x01, 0x02, 0x03, 0x04 };
+    CPUState cpu;
+    memcpy(memory, code, sizeof(code));
+    memcpy(memory + DATA, data, sizeof(data));
+    i386_init(&cpu, memory, sizeof(memory));
+    cpu.port_write = log_port;
+    cpu.port_read = count_port;
+    cpu.regs.edx = PORT;
+    cpu.regs.esi = DATA;
+    cpu.regs.edi = DEST;
+    cpu.regs.ds = 0x40;    /* only the override reaches DATA */
+
+    port_count = 0;
+    i386_step(&cpu);
+    cpu.regs.ds = 0;
+    cpu.regs.ecx = 2;
+    i386_step(&cpu);
+    int failed = port_count != 3 || memcmp(port_log, expected, sizeof(expected)) != 0 ||
+        cpu.regs.esi != DATA + 5 || cpu.regs.ecx != 0;
+
+    port_count = 0;
+    cpu.regs.ecx = 3;
+    i386_step(&cpu);
+    failed |= memcmp(memory + DEST, "\1\2\3", 4) != 0 || cpu.regs.edi != DEST + 3 || cpu.regs.ecx != 0;
+    if(failed){
+        fprintf(stderr, "INS/OUTS did not transfer\n");
+    }
+
+    return failed;
+}
+
 int main(void){
+    if(test_near_jcc16()){
+        return 1;
+    }
+    if(test_string_io()){
+        return 1;
+    }
     if(test_branch_wrap(0xE9, "JMP") || test_branch_wrap(0xE8, "CALL")){
         return 1;
     }
