@@ -732,6 +732,32 @@ static int test_child_pit_irq(void){
     return failed;
 }
 
+/* INT 1Ch AH=00h reads the calendar: BCD year, month << 4 | weekday,
+   day, hour, minute, second.  Fixed, as DOS AH=2Ah, so runs repeat. */
+static int test_calendar_read(void){
+    static const u8 expected[] = { 0x25, 0x55, 0x30, 0x12, 0x00, 0x00 };
+    enum { CALENDAR_INT = 0x1C, BUF_SEG = 0x0200, BUF_OFF = 0x0010 };
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    m->cpu.regs.eax = 0;
+    m->cpu.regs.es = BUF_SEG;
+    m->cpu.regs.ebx = BUF_OFF;
+    BOOL handled = pc98_interrupt(&m->cpu, CALENDAR_INT);
+
+    int failed = !handled || memcmp(m->mem + ((u32)BUF_SEG << 4) + BUF_OFF, expected, sizeof(expected));
+    if(failed){
+        fprintf(stderr, "INT 1Ch AH=00h did not read the calendar\n");
+    }
+
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
 /* The 86 board reports its interrupt jumper in SSG port A, bits 6-7.
    It must name INT5, the line the board's IRQ is raised on. */
 static int test_fm_int_jumper(void){
@@ -969,6 +995,10 @@ int main(void){
     }
 
     if(test_create_psp()){
+        return 1;
+    }
+
+    if(test_calendar_read()){
         return 1;
     }
 

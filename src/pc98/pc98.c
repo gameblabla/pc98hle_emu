@@ -2202,8 +2202,28 @@ BOOL pc98_interrupt(CPUState *cpu, u8 vector){
     return pc98_bios_service(m,cpu,vector);
 }
 
+/* INT 1Ch AH=00h: the calendar as six BCD bytes at ES:BX (year, month << 4
+   | weekday, day, hour, minute, second).  Fixed, like DOS AH=2Ah, so runs
+   repeat: Friday 2025-05-30 12:00:00. */
+static BOOL pc98_calendar(PC98 *m, CPUState *cpu){
+    static const u8 now[] = { 0x25, 0x55, 0x30, 0x12, 0x00, 0x00 };
+    enum { CALENDAR_READ = 0x00, CALENDAR_WRITE = 0x01 };
+    if(ah(cpu) == CALENDAR_WRITE){
+        return TRUE;
+    }
+    if(ah(cpu) != CALENDAR_READ){
+        fprintf(stderr, "BIOS INT 1Ch AH=%02X not implemented\n", ah(cpu));
+        return TRUE;
+    }
+
+    u32 at = phys(cpu->regs.es, get_bx(cpu));
+    memcpy(m->mem + at, now, sizeof(now));
+    return TRUE;
+}
+
 static BOOL pc98_bios_service(PC98 *m, CPUState *cpu, u8 vector){
     switch(vector){
+    case 0x1C: return pc98_calendar(m, cpu);
     case 0x1F:
         if(ah(cpu) == PC98_EXTMEM_COPY){
             return pc98_extmem_copy(m, cpu);
