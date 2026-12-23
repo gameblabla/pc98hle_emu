@@ -233,7 +233,6 @@ static int test_text_reverse_mask(void){
 
     m->gdc_display_pitch = 80;
     m->text_layer_visible = 1;
-    m->system_line_visible = 1;
     pc98_text_reset(&m->text);
     m->mem = calloc(1, PC98_MEM_SIZE);
     if(!m->mem){
@@ -261,7 +260,49 @@ static int test_text_reverse_mask(void){
     return 1;
 }
 
+/* Row 25 belongs to the program once the function keys are hidden: Rusty
+   masks the picture there with black cells. */
+static int test_bottom_row_mask(void){
+    enum { BOTTOM_CELL = (PC98_TEXT_ROWS - 1) * PC98_TEXT_COLS * 2 };
+    PC98 *m = new_machine();
+    if(!m){
+        return 1;
+    }
+
+    m->gdc_display_pitch = 80;
+    m->text_layer_visible = 1;
+    pc98_text_reset(&m->text);
+    m->mem = calloc(1, PC98_MEM_SIZE);
+    if(!m->mem){
+        free(m);
+        return 1;
+    }
+    m->mem[PC98_TEXT_VRAM_CODE + BOTTOM_CELL] = ' ';
+    m->mem[PC98_TEXT_VRAM_ATTR + BOTTOM_CELL] = PC98_TATTR_VISIBLE | PC98_TATTR_REVERSE;
+
+    pc98_render(m);
+
+    u32 *line = (u32 *)m->screen->pixels + (PC98_GFX_H - 1) * PC98_GFX_W;
+    u32 masked = line[0];
+    u32 uncovered = line[TEXT_CELL_DOTS];
+    free(m->mem);
+    free(m);
+    SDL_Quit();
+
+    if(!masked && uncovered){
+        return 0;
+    }
+
+    fprintf(stderr, "Bottom row mask failed: masked=%08x next=%08x\n",
+            masked, uncovered);
+    return 1;
+}
+
 int main(void){
+    if(test_bottom_row_mask()){
+        return 1;
+    }
+
     if(test_full_width()){
         return 1;
     }

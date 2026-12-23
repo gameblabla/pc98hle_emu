@@ -1325,7 +1325,68 @@ static int test_slave_irq_chain(void){
     return 1;
 }
 
+/* CONFIG.SYS may put blanks around "=": "shell = boot.com". */
+static int test_config_shell(void){
+    static const char config[] = "BUFFERS=8\r\nshell = boot.com\r\n";
+    static const u8 program[] = { 0xF4 };
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    HDIFile *f = hdi_create(&m->hdi, "CONFIG.SYS");
+    hdi_write_file(&m->hdi, f, 0, (const u8 *)config, sizeof(config) - 1u);
+    f = hdi_create(&m->hdi, "COMMAND.COM");
+    hdi_write_file(&m->hdi, f, 0, program, sizeof(program));
+    f = hdi_create(&m->hdi, "BOOT.COM");
+    hdi_write_file(&m->hdi, f, 0, program, sizeof(program));
+    m->hdi_mounted = 1;
+
+    int failed = !pc98_boot_hdi(m) || strcmp(m->program_path, "BOOT.COM") != 0;
+    if(failed){
+        fprintf(stderr, "CONFIG.SYS shell ignored: %s\n", m->program_path);
+    }
+
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
+/* ESC [>1h erases the function-key labels from row 25. */
+static int test_hide_key_line(void){
+    static const char hide[] = "\x1B[>1h";
+    enum { DOS_INT = 0x21, DOS_PUTC = 0x02,
+           LABEL = PC98_TEXT_VRAM_CODE + (PC98_TEXT_ROWS - 1) * PC98_TEXT_COLS * 2 };
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    m->mem[LABEL] = 'F';
+    for(const char *p = hide; *p; p++){
+        m->cpu.regs.eax = DOS_PUTC << 8;
+        m->cpu.regs.edx = (u8)*p;
+        pc98_interrupt(&m->cpu, DOS_INT);
+    }
+
+    int failed = m->mem[LABEL] == 'F';
+    if(failed){
+        fprintf(stderr, "Hidden function-key line kept its labels\n");
+    }
+
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
 int main(void){
+    int failures = test_config_shell() + test_hide_key_line();
+    if(failures){
+        return 1;
+    }
+
     if(test_slave_irq_chain()){
         return 1;
     }

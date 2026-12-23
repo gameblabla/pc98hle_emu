@@ -77,7 +77,6 @@ typedef struct {
     u16 dos_last_error; /* AX of the last failed INT 21h, for AH=59h */
     u8 sjis_lead;       /* first byte of a console kanji, 0 when none */
     int cursor_visible;
-    int system_line_visible;
     u8 text_screen_mode;
     /* resident_top is the first paragraph above resident DOS children. */
     /* PC-9801-86 sound board.  cpu_hz lets the OPNA convert its master-clock

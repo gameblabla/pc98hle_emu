@@ -1407,13 +1407,15 @@ static void pc98_csi_final(PC98 *m, unsigned char final){
         int n = csi_get_num(p, 0);
         /* NEC console private controls used by PC-98 DOS programs.
            ESC [ > 5 h/l toggles cursor visibility.  ESC [ > 1 h/l toggles
-           the system/function-key line.  On the software text layer, hiding
-           the system line also clears the bottom row. */
+           the system/function-key line.  Hiding it erases the labels and
+           leaves the bottom row to the program. */
         if(n == 5){ m->cursor_visible = (final == 'l'); return; }
         if(n == 1){
-            m->system_line_visible = (final == 'l');
             if(final == 'h'){
                 int y = PC98_TEXT_ROWS - 1;
+                u32 row = (u32)(y * PC98_TEXT_COLS * 2);
+                memset(m->mem + PC98_TEXT_VRAM_CODE + row, 0, PC98_TEXT_COLS * 2);
+                memset(m->mem + PC98_TEXT_VRAM_ATTR + row, 0, PC98_TEXT_COLS * 2);
                 memset(m->text_ch[y], ' ', PC98_TEXT_COLS);
                 memset(m->text_attr[y], PC98_TEXT_ATTR_NORMAL, PC98_TEXT_COLS);
             }
@@ -1458,7 +1460,6 @@ int pc98_init(PC98 *m, int scale){
     m->cpu_hz = 16000000.0;
     pc98_pcm86_set_clocks(&m->pcm86, m->cpu_hz, m->opna.sample_rate);
     m->cursor_visible = 1;
-    m->system_line_visible = 1;
     m->text_layer_visible = 1;
     m->analog_16 = 1;
     m->display_analog_16 = 1;
@@ -3997,7 +3998,11 @@ static HDIFile *config_shell(HDI *h, char *tail, size_t tail_size){
         while(pos<len && data[pos]!='=' && data[pos]!='\r' && data[pos]!='\n'){
             pos++;
         }
-        if(pos>=len || data[pos]!='=' || pos-start!=5 ||
+        u32 name_end=pos;                          /* "shell = boot.com" */
+        while(name_end>start && (data[name_end-1]==' ' || data[name_end-1]=='\t')){
+            name_end--;
+        }
+        if(pos>=len || data[pos]!='=' || name_end-start!=5 ||
            strncasecmp((const char *)data+start,"shell",5)!=0){
             while(pos<len && data[pos]!='\n'){
                 pos++;

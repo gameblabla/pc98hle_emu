@@ -220,9 +220,7 @@ static void render_compose_line(PC98 *m, unsigned y, u32 *row,
                                    m->display_palette);
     }
 
-    unsigned text_rows = m->system_line_visible ? PC98_GFX_H
-                                                : PC98_GFX_H - PC98_TEXT_ROW_HEIGHT;
-    if(!m->text_layer_visible || !m->mem || y >= text_rows) return;
+    if(!m->text_layer_visible || !m->mem || y >= PC98_GFX_H) return;
     pc98_text_draw_line(&m->text, m->mem + PC98_TEXT_VRAM_CODE,
                         m->mem + PC98_TEXT_VRAM_ATTR, y, row, PC98_GFX_W, text_pal);
 }
