@@ -347,10 +347,56 @@ static void test_fm_retrigger(void){
     check(sample_peak(buf, HEAD_FRAMES) > 1000, "FM retrigger is lost");
 }
 
+/* Channel 3, special mode, algorithm 4: each carrier of its own, and the
+   two together make the whole channel. */
+enum { SOLO_FRAMES = 4410, SOLO_WHOLE = 0 };
+
+static void render_carrier(unsigned slot, s32 *mix){
+    PC98Fm *fm = pc98_fm_reset(NULL);
+    static const u8 regs[][2] = {
+        {0x27, 0x40}, {0xB2, 0x04}, {0xB6, 0xC0},
+        {0x32, 1}, {0x36, 1}, {0x3A, 1}, {0x3E, 1},
+        {0x42, 30}, {0x46, 30}, {0x4A, 10}, {0x4E, 10},
+        {0x52, 31}, {0x56, 31}, {0x5A, 31}, {0x5E, 31},
+        {0x82, 15}, {0x86, 15}, {0x8A, 15}, {0x8E, 15},
+        {0xAD, 0x22}, {0xA9, 0x69}, {0xAE, 0x22}, {0xAA, 0x69},
+        {0xAC, 0x1A}, {0xA8, 0x69}, {0xA6, 0x1A}, {0xA2, 0x69},
+        {0x28, 0xF2}
+    };
+
+    pc98_fm_set_rate(fm, 44100);
+    if(slot != SOLO_WHOLE){
+        pc98_fm_solo_carrier(fm, 2, slot - 1);
+    }
+    for(unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); i++){
+        pc98_fm_write(fm, 0, regs[i][0], regs[i][1]);
+    }
+    memset(mix, 0, SOLO_FRAMES * 2 * sizeof(*mix));
+    pc98_fm_mix(fm, mix, SOLO_FRAMES, ~0u);
+    pc98_fm_free(fm);
+}
+
+static void test_fm_solo_carrier(void){
+    static s32 whole[SOLO_FRAMES * 2], second[SOLO_FRAMES * 2], fourth[SOLO_FRAMES * 2];
+    int worst = 0;
+
+    render_carrier(SOLO_WHOLE, whole);
+    render_carrier(2, second);
+    render_carrier(4, fourth);
+    for(unsigned i = 0; i < SOLO_FRAMES * 2; i++){
+        int off = abs(whole[i] - second[i] - fourth[i]);
+        worst = off > worst ? off : worst;
+    }
+    check(sample_peak(second, SOLO_FRAMES) > 1000, "FM solo: operator 2 heard");
+    check(sample_peak(fourth, SOLO_FRAMES) > 1000, "FM solo: operator 4 heard");
+    check(worst <= 16, "FM solo: the carriers add up to the channel");
+}
+
 int main(void){
     test_ssg_level();
     test_fm_lfo();
     test_fm_retrigger();
+    test_fm_solo_carrier();
     test_ssg_envelope();
     test_chip_id();
     test_timers();

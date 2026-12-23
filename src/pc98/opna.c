@@ -1,4 +1,5 @@
 #include "pc98/opna.h"
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -16,6 +17,9 @@
 #define TIMER_CTRL_ENABLE_B 0x08u
 #define TIMER_CTRL_RESET_A  0x10u
 #define TIMER_CTRL_RESET_B  0x20u
+
+#define OPNA_FM_CHANNELS     6u
+#define OPNA_FM_SLOTS        4u
 
 /* Register FFh reads the chip ID: 01h on a YM2608. */
 #define OPNA_REG_CHIP_ID     0xFFu
@@ -171,6 +175,20 @@ u8 pc98_opna_read(PC98Opna *o, unsigned part, int is_data, u64 cycle){
     return o->reg[part & 1u][o->addr[part & 1u]];
 }
 
+/* PC98_SOUND_SOLO=fmC.S: operator S (1..4) of channel C. */
+static void solo_carrier(PC98Fm *fm){
+    const char *solo = getenv("PC98_SOUND_SOLO");
+    unsigned channel;
+    unsigned slot;
+
+    if(!solo || sscanf(solo, "fm%u.%u", &channel, &slot) != 2){
+        return;
+    }
+    if(channel < OPNA_FM_CHANNELS && slot >= 1 && slot <= OPNA_FM_SLOTS){
+        pc98_fm_solo_carrier(fm, channel, slot - 1);
+    }
+}
+
 void pc98_opna_reset(PC98Opna *o){
     PC98Fm *fm = o->fm;
     memset(o, 0, sizeof(*o));
@@ -180,6 +198,7 @@ void pc98_opna_reset(PC98Opna *o){
     o->ssg_noise_shift = 1;
     o->fm = pc98_fm_reset(fm);
     pc98_fm_set_rate(o->fm, o->sample_rate);
+    solo_carrier(o->fm);
     adpcm_initialize(o->sample_rate);
     adpcm_setvol(128u);
     adpcm_reset(&o->adpcm);
@@ -302,7 +321,7 @@ static s32 opna_ssg_sample(PC98Opna *o, u32 heard){
 }
 
 /* PC98_SOUND_SOLO=SOURCE: only one source is heard, to record it alone:
-   fm0..fm5, ssg0..ssg2, rhythm, adpcm, pcm86 (pc98_sound_solo). */
+   fm0..fm5 (fm2.1..fm2.4: one carrier), ssg0..ssg2, rhythm, adpcm, pcm86 (pc98_sound_solo). */
 static u32 sound_solo(void){
     static const char *const names[SOUND_SOLO_SOURCES] = {
         "fm0", "fm1", "fm2", "fm3", "fm4", "fm5", "ssg0", "ssg1", "ssg2", "rhythm", "adpcm", "pcm86"
@@ -319,7 +338,8 @@ static u32 sound_solo(void){
         return mask;
     }
     for(unsigned i = 0; i < SOUND_SOLO_SOURCES; i++){
-        if(strcmp(solo, names[i]) == 0){
+        size_t size = strlen(names[i]);
+        if(strncmp(solo, names[i], size) == 0 && (solo[size] == '\0' || solo[size] == '.')){
             mask = 1u << i;
         }
     }

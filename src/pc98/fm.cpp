@@ -27,6 +27,13 @@ constexpr u8 REG_LFO = 0x22;
 constexpr u8 REG_MODE = 0x27;
 constexpr u8 REG_KEYON = 0x28;
 constexpr u8 MODE_CH3 = 0xC0;
+constexpr u8 REG_TL = 0x40;
+constexpr u8 REG_ALGORITHM = 0xB0;
+constexpr u8 TL_SILENT = 0x7F;
+constexpr unsigned SLOTS = 4;
+constexpr u8 TL_OFFSET[SLOTS] = {0, 8, 4, 12};      /* operators 1..4 */
+/* Operators heard, by algorithm; bit 0 = operator 1. */
+constexpr u8 CARRIERS[8] = {8, 8, 8, 8, 10, 14, 14, 15};
 
 }
 
@@ -41,6 +48,11 @@ struct PC98Fm {
     u8 released[8];                  /* slots keyed off since the last clock */
     u8 keyed[8];
     u32 heard;
+    bool solo;                       /* only one carrier of a channel */
+    unsigned solo_channel;
+    unsigned solo_slot;
+    u8 solo_tl[SLOTS];               /* as the program wrote them */
+    u8 solo_algorithm;
 };
 
 static void build_filter(PC98Fm *fm, unsigned sample_rate){
@@ -85,6 +97,7 @@ PC98Fm *pc98_fm_reset(PC98Fm *fm){
     fm->head = 0;
     fm->phase = 0.0;
     fm->heard = Engine::ALL_CHANNELS;
+    fm->solo = false;
 
     return fm;
 }
@@ -112,6 +125,37 @@ static void write_keyon(PC98Fm *fm, u8 value){
     fm->engine.write(REG_KEYON, value);
 }
 
+void pc98_fm_solo_carrier(PC98Fm *fm, unsigned channel, unsigned slot){
+    fm->solo = true;
+    fm->solo_channel = channel;
+    fm->solo_slot = slot;
+    std::memset(fm->solo_tl, TL_SILENT, sizeof(fm->solo_tl));
+    fm->solo_algorithm = 0;
+}
+
+/* Modulators keep their level: they shape the carrier that is left. */
+static void write_solo(PC98Fm *fm, unsigned part, u8 addr, u8 value){
+    unsigned channel = fm->solo_channel % 3;
+
+    if(part != fm->solo_channel / 3){
+        return;
+    }
+    if(addr == REG_ALGORITHM + channel){
+        fm->solo_algorithm = value & 7u;
+    }
+    for(unsigned i = 0; i < SLOTS; i++){
+        u8 reg = (u8)(REG_TL + TL_OFFSET[i] + channel);
+        if(addr == reg){
+            fm->solo_tl[i] = value;
+        }
+        if(addr != reg && addr != REG_ALGORITHM + channel){
+            continue;
+        }
+        bool muted = i != fm->solo_slot && ((CARRIERS[fm->solo_algorithm] >> i) & 1u);
+        fm->engine.write((u16)(part << 8 | reg), muted ? TL_SILENT : fm->solo_tl[i]);
+    }
+}
+
 void pc98_fm_write(PC98Fm *fm, unsigned part, u8 addr, u8 value){
     if(part == 0 && addr == REG_KEYON){
         write_keyon(fm, value);
@@ -123,6 +167,9 @@ void pc98_fm_write(PC98Fm *fm, unsigned part, u8 addr, u8 value){
     }
     if((part == 0 && addr == REG_LFO) || (addr >= 0x30 && addr < 0xB8)){
         fm->engine.write((u16)(part << 8 | addr), value);
+    }
+    if(fm->solo){
+        write_solo(fm, part, addr, value);
     }
 }
 
