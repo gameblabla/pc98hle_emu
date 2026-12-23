@@ -40,12 +40,18 @@ typedef struct {
     const char *keys;          /* "FRAME:KEY,..." press schedule */
     const char *watch;         /* "ADDR,..." execution addresses to log */
     const char *watch_dump;    /* file for the dump range at each first-address hit */
+    const char *feed;          /* "FROM:FILE" values and bytes for the program at --watch hits */
 } Options;
 
 static u32 g_watch[WATCH_MAX];
 static unsigned g_watch_count;
 static FILE *g_watch_dump;
 static u32 g_watch_dump_addr, g_watch_dump_len;
+static FILE *g_feed;
+static u32 g_feed_skip;        /* hits of the first address before the file begins */
+static u16 g_feed_value[16];   /* for AX at the second address */
+static int g_feed_done;        /* the run ends then */
+static unsigned g_feed_count, g_feed_hit;  /* none: leave AX alone */
 
 static void usage(const char *argv0){
     fprintf(stderr,
@@ -86,6 +92,13 @@ static void usage(const char *argv0){
 "                       execution reaches ADDR (linear, or SEG:OFF)\n"
 "  --watch-dump OUT.bin append --dump-range whenever the first --watch\n"
 "                       address is reached\n"
+"  --feed FROM:FILE     the first --watch address, from its hit number FROM on\n"
+"                       (0 is the first), takes a line of FILE each time:\n"
+"                       VALUE[,VALUE...] ADDRESS=BYTE ... in hex.  The bytes are\n"
+"                       written to memory, after --watch-dump; the values go to\n"
+"                       AX at the second address, one for each hit until the next\n"
+"                       line, then the last two in turn.  The run ends with\n"
+"                       the file\n"
 "  --mcp                serve the MCP tool protocol on stdin/stdout\n",
         argv0, DEFAULT_SF2);
 }
@@ -104,11 +117,41 @@ static void cov_hook(CPUState *cpu){
     dbg_cov_mark(cpu->regs.eip,dbg_disasm(cpu->memory,cpu->memory_size,cpu->regs.eip,DBG_BITS_16,&insn));
 }
 
+static void feed_line(CPUState *cpu){
+    char line[1024];
+    char *p = line;
+    if(g_feed_skip){ g_feed_skip--; return; }
+    g_feed_count = g_feed_hit = 0;
+    if(!fgets(line,sizeof(line),g_feed)){ g_feed_done = 1; return; }
+    do g_feed_value[g_feed_count++] = (u16)strtoul(p,&p,16); while(*p++ == ',' && g_feed_count < 16);
+    for(;;){
+        char *end;
+        u32 a = (u32)strtoul(p,&end,16);
+        if(end == p || *end != '=') return;
+        u8 v = (u8)strtoul(end + 1,&p,16);
+        if(a < cpu->memory_size) cpu->memory[a] = v;
+    }
+}
+
+static u16 feed_value(void){
+    unsigned k = g_feed_hit++, n = g_feed_count;
+    return g_feed_value[k < n ? k : n < 2 ? 0 : n - 2 + (k - n) % 2];
+}
+
+static int start_feed(const char *arg){
+    char *file;
+    g_feed_skip = (u32)strtoul(arg,&file,0);
+    if(*file != ':') return 0;
+    g_feed = fopen(file + 1,"r");
+    return g_feed != NULL;
+}
+
 static void watch_hook(CPUState *cpu){
     unsigned i;
     for(i=0;i<g_watch_count && g_watch[i] != cpu->regs.eip;i++) {}
     if(i == g_watch_count) return;
     const int first = i == 0;
+    if(i == 1 && g_feed_count) cpu->regs.eax = (cpu->regs.eax & ~0xFFFFu) | feed_value();
     const CPURegisters *r = &cpu->regs;
     fprintf(stderr,"watch %04X:%04X ax=%04X bx=%04X cx=%04X dx=%04X si=%04X di=%04X bp=%04X ds=%04X es=%04X |",
             r->cs,(unsigned)(r->eip - ((u32)r->cs << 4)) & 0xFFFFu,(unsigned)r->eax & 0xFFFFu,(unsigned)r->ebx & 0xFFFFu,
@@ -125,8 +168,9 @@ static void watch_hook(CPUState *cpu){
     }
     fputc('\n',stderr);
 
-    if(!g_watch_dump || !first) return;
-    fwrite(cpu->memory + g_watch_dump_addr,1,g_watch_dump_len,g_watch_dump);
+    if(!first) return;
+    if(g_watch_dump) fwrite(cpu->memory + g_watch_dump_addr,1,g_watch_dump_len,g_watch_dump);
+    if(g_feed) feed_line(cpu);
 }
 
 /* Example: --watch 1000:0200 --dump-range 0x20000:256 --watch-dump out.bin
@@ -238,7 +282,7 @@ static void apply_keys(Session *s, const char *keys, unsigned frame){
 }
 
 static void run_frames(Session *s, const Options *o){
-    for(unsigned i=0;i<o->frames && s->m.running;i++){
+    for(unsigned i=0;i<o->frames && s->m.running && !g_feed_done;i++){
         apply_keys(s,o->keys,s->frames);
         session_run(s,1);
 
@@ -316,6 +360,7 @@ int main(int argc, char **argv){
         else if(strcmp(a,"--mcp") == 0) o.mcp = 1;
         else if(strcmp(a,"--keys") == 0 && has_value) o.keys = argv[++i];
         else if(strcmp(a,"--watch") == 0 && has_value) o.watch = argv[++i];
+        else if(strcmp(a,"--feed") == 0 && has_value) o.feed = argv[++i];
         else if(strcmp(a,"--watch-dump") == 0 && has_value) o.watch_dump = argv[++i];
         else if(a[0] != '-' && positional_count < 1 + PC98_DISK_B_MAX) positional[positional_count++] = a;
         else fprintf(stderr,"ignoring argument: %s\n",a);
@@ -347,6 +392,7 @@ int main(int argc, char **argv){
             session_close(&s);
             return 1;
         }
+        if(o.feed && !start_feed(o.feed)){ fprintf(stderr,"--feed expects FROM:FILE\n"); session_close(&s); return 1; }
         pc98_set_exec_hook(watch_hook);
     }
     if(o.wav && !session_wav_start(&s,o.wav)) fprintf(stderr,"could not open %s\n",o.wav);
