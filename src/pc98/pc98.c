@@ -1781,7 +1781,7 @@ void pc98_text_putc(PC98 *m, unsigned char ch){
     if(m->esc_state){
         if(m->esc_state == 1){
             if(ch == '['){ m->esc_state = 2; m->esc_len = 0; return; }
-            if(ch == 'c'){ pc98_clear_text_layer(m); m->esc_state = 0; return; }
+            if(ch == 'c' || ch == '*'){ pc98_clear_text_layer(m); m->esc_state = 0; return; }
             m->esc_state = 0;
             return;
         }

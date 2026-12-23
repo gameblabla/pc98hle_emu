@@ -1381,8 +1381,35 @@ static int test_hide_key_line(void){
     return failed;
 }
 
+/* ESC * clears the screen, as ESC [2J does. */
+static int test_console_clear(void){
+    static const char clear[] = "\x1B*";
+    enum { DOS_INT = 0x21, DOS_PUTC = 0x02 };
+    PC98 *m = malloc(sizeof(*m));
+    if(!m || !pc98_init(m, 1)){
+        free(m);
+        return 1;
+    }
+
+    m->mem[PC98_TEXT_VRAM_CODE] = 'A';
+    for(const char *p = clear; *p; p++){
+        m->cpu.regs.eax = DOS_PUTC << 8;
+        m->cpu.regs.edx = (u8)*p;
+        pc98_interrupt(&m->cpu, DOS_INT);
+    }
+
+    int failed = m->mem[PC98_TEXT_VRAM_CODE] == 'A';
+    if(failed){
+        fprintf(stderr, "ESC * left the text on screen\n");
+    }
+
+    pc98_destroy(m);
+    free(m);
+    return failed;
+}
+
 int main(void){
-    int failures = test_config_shell() + test_hide_key_line();
+    int failures = test_config_shell() + test_hide_key_line() + test_console_clear();
     if(failures){
         return 1;
     }
