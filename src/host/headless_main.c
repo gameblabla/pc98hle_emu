@@ -39,10 +39,13 @@ typedef struct {
     unsigned progress;
     const char *keys;          /* "FRAME:KEY,..." press schedule */
     const char *watch;         /* "ADDR,..." execution addresses to log */
+    const char *watch_dump;    /* file for the dump range at each first-address hit */
 } Options;
 
 static u32 g_watch[WATCH_MAX];
 static unsigned g_watch_count;
+static FILE *g_watch_dump;
+static u32 g_watch_dump_addr, g_watch_dump_len;
 
 static void usage(const char *argv0){
     fprintf(stderr,
@@ -53,7 +56,8 @@ static void usage(const char *argv0){
 "  --cpu-mhz MHZ        CPU clock (default 16)\n"
 "  --gdc-clock 2.5|5    uPD7220 dot clock DIP switch (default 2.5)\n"
 "  --sf2 PATH           SoundFont for the MIDI device (default %s)\n"
-"  --keys F:KEY,...     press KEY at frame F (RETURN, SPACE, ESC, Z, UP, F1, ...)\n"
+"  --keys F:KEY[*N],... press KEY at frame F for N frames (default 4)\n"
+"                       (RETURN, SPACE, ESC, Z, UP, F1, ...)\n"
 "  --insn-budget N      instructions per video frame; overrides --cpu-mhz\n"
 "  --frames N           frames to run (default 0)\n"
 "\n"
@@ -80,6 +84,8 @@ static void usage(const char *argv0){
 "  --progress N         log CPU state every N frames\n"
 "  --watch ADDR,...     log registers, stack and ES:BX bytes whenever\n"
 "                       execution reaches ADDR (linear, or SEG:OFF)\n"
+"  --watch-dump OUT.bin append --dump-range whenever the first --watch\n"
+"                       address is reached\n"
 "  --mcp                serve the MCP tool protocol on stdin/stdout\n",
         argv0, DEFAULT_SF2);
 }
@@ -102,6 +108,7 @@ static void watch_hook(CPUState *cpu){
     unsigned i;
     for(i=0;i<g_watch_count && g_watch[i] != cpu->regs.eip;i++) {}
     if(i == g_watch_count) return;
+    const int first = i == 0;
     const CPURegisters *r = &cpu->regs;
     fprintf(stderr,"watch %04X:%04X ax=%04X bx=%04X cx=%04X dx=%04X si=%04X di=%04X bp=%04X ds=%04X es=%04X |",
             r->cs,(unsigned)(r->eip - ((u32)r->cs << 4)) & 0xFFFFu,(unsigned)r->eax & 0xFFFFu,(unsigned)r->ebx & 0xFFFFu,
@@ -117,6 +124,20 @@ static void watch_hook(CPUState *cpu){
         fprintf(stderr," %02X",a < cpu->memory_size ? cpu->memory[a] : 0u);
     }
     fputc('\n',stderr);
+
+    if(!g_watch_dump || !first) return;
+    fwrite(cpu->memory + g_watch_dump_addr,1,g_watch_dump_len,g_watch_dump);
+}
+
+/* Example: --watch 1000:0200 --dump-range 0x20000:256 --watch-dump out.bin
+   appends 256 bytes each time 1000:0200 runs. */
+static int start_watch_dump(const Options *o){
+    if(!o->dump_len || o->dump_addr >= PC98_MEM_SIZE || o->dump_len > PC98_MEM_SIZE - o->dump_addr) return 0;
+
+    g_watch_dump_addr = o->dump_addr;
+    g_watch_dump_len = o->dump_len;
+    g_watch_dump = fopen(o->watch_dump,"wb");
+    return g_watch_dump != NULL;
 }
 
 /* ADDR is linear, or SEG:OFF in hex. */
@@ -194,7 +215,8 @@ static void run_trace(Session *s, unsigned insns){
 enum { KEY_HOLD_FRAMES = 4, KEY_NAME_MAX = 16 };
 
 /* Applies the --keys schedule for the frame about to run: a key goes down
-   at its frame and up KEY_HOLD_FRAMES later.  Example: "300:RETURN,420:Z". */
+   at its frame and up KEY_HOLD_FRAMES later, or as many as "*N" says.
+   Example: "300:RETURN,420:Z,500:RIGHT*120". */
 static void apply_keys(Session *s, const char *keys, unsigned frame){
     for(const char *p = keys; p && *p; ){
         char *end = NULL;
@@ -203,10 +225,12 @@ static void apply_keys(Session *s, const char *keys, unsigned frame){
         const char *name = end + 1;
         size_t n = strcspn(name,",");
         char key[KEY_NAME_MAX];
-        snprintf(key,sizeof(key),"%.*s",(int)n,name);
+        const size_t len = strcspn(name,"*,");
+        snprintf(key,sizeof(key),"%.*s",(int)len,name);
+        const unsigned hold = name[len] == '*' ? (unsigned)strtoul(name + len + 1,NULL,0) : KEY_HOLD_FRAMES;
 
         if(frame == at && !session_key_event(s,key,PC98_KEY_DOWN)) fprintf(stderr,"unknown key %s\n",key);
-        if(frame == at + KEY_HOLD_FRAMES) session_key_event(s,key,PC98_KEY_UP);
+        if(frame == at + hold) session_key_event(s,key,PC98_KEY_UP);
 
         p = name + n;
         if(*p == ',') p++;
@@ -292,6 +316,7 @@ int main(int argc, char **argv){
         else if(strcmp(a,"--mcp") == 0) o.mcp = 1;
         else if(strcmp(a,"--keys") == 0 && has_value) o.keys = argv[++i];
         else if(strcmp(a,"--watch") == 0 && has_value) o.watch = argv[++i];
+        else if(strcmp(a,"--watch-dump") == 0 && has_value) o.watch_dump = argv[++i];
         else if(a[0] != '-' && positional_count < 1 + PC98_DISK_B_MAX) positional[positional_count++] = a;
         else fprintf(stderr,"ignoring argument: %s\n",a);
     }
@@ -317,6 +342,11 @@ int main(int argc, char **argv){
     }
     else if(o.watch){
         if(!parse_watch(o.watch)){ fprintf(stderr,"--watch expects ADDR or SEG:OFF, up to %d\n",WATCH_MAX); session_close(&s); return 1; }
+        if(o.watch_dump && !start_watch_dump(&o)){
+            fprintf(stderr,"--watch-dump needs a writable file and --dump-range\n");
+            session_close(&s);
+            return 1;
+        }
         pc98_set_exec_hook(watch_hook);
     }
     if(o.wav && !session_wav_start(&s,o.wav)) fprintf(stderr,"could not open %s\n",o.wav);
